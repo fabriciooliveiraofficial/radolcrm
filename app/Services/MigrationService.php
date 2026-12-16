@@ -8,7 +8,7 @@ use App\Core\Database;
 
 final class MigrationService
 {
-    private const VERSION = 26;
+    private const VERSION = 27;
 
     public function __construct(private readonly Database $db)
     {
@@ -1443,6 +1443,15 @@ final class MigrationService
                     ]
                 );
             }
+        }
+
+        if ($version < 27) {
+            $this->db->query(
+                "UPDATE payments
+                 SET created_at = DATE_SUB(created_at, INTERVAL 1 MINUTE)
+                 WHERE status = 'paid'
+                   AND notes LIKE '%[Estornado — histórico preservado]%'"
+            );
         }
 
         $this->db->query(

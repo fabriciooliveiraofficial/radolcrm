@@ -13,7 +13,7 @@ if(in_array($currency,['BRL','USD'],true)){ $where.=' AND p.currency=?';$params[
 $dateExpr="COALESCE(CASE WHEN p.currency='USD' THEN COALESCE(p.settlement_date,p.payment_date) ELSE p.payment_date END,p.due_date,DATE(p.created_at))";
 if($from!==''){ $where.=" AND {$dateExpr} >= ?"; $params[]=$from; }
 if($to!==''){ $where.=" AND {$dateExpr} <= ?"; $params[]=$to; }
-$pagination=pagination($db,'SELECT COUNT(*) FROM payments p JOIN clients c ON c.id=p.client_id LEFT JOIN categories cat ON cat.id=p.category_id'.$where,'SELECT p.*,c.name client,c.deleted_at client_deleted_at,cat.name category_name,cat.icon category_icon,cat.color category_color FROM payments p JOIN clients c ON c.id=p.client_id LEFT JOIN categories cat ON cat.id=p.category_id'.$where." ORDER BY {$dateExpr} DESC,p.id DESC",$params);
+$pagination=pagination($db,'SELECT COUNT(*) FROM payments p JOIN clients c ON c.id=p.client_id LEFT JOIN categories cat ON cat.id=p.category_id'.$where,'SELECT p.*,c.name client,c.deleted_at client_deleted_at,cat.name category_name,cat.icon category_icon,cat.color category_color FROM payments p JOIN clients c ON c.id=p.client_id LEFT JOIN categories cat ON cat.id=p.category_id'.$where." ORDER BY {$dateExpr} DESC, p.created_at DESC, p.id DESC",$params);
 $edit=isset($_GET['edit'])?$db->fetch('SELECT * FROM payments WHERE id=?',[(int)$_GET['edit']]):null; $showForm=isset($_GET['new'])||$edit;
 $showOneoff = isset($_GET['oneoff']) && $auth->canWrite();
 $needFormLists = $showForm || $showOneoff;

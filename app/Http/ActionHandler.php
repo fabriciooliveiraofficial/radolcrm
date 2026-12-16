@@ -1551,7 +1551,9 @@ final class ActionHandler
 
     private function resetCashFlow(): string
     {
-        $this->auth->requireAdmin();
+        if (!$this->auth->isAdmin()) {
+            throw new RuntimeException('Apenas administradores podem zerar o fluxo de caixa.');
+        }
         $this->db->transaction(static function (Database $db): void {
             $db->query('DELETE FROM cash_entries');
             $db->query('DELETE FROM payments');
