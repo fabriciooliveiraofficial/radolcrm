@@ -206,7 +206,7 @@ if ($isOneOff) {
     );
 
     $status = (string) ($sub['status'] ?? 'active');
-    $canCheckout = $status !== 'canceled' && $netAmount > 0;
+    $canCheckout = empty($sub['stripe_subscription_id']) && $status !== 'canceled' && $netAmount > 0;
     $hasBillingPortal = !empty($sub['stripe_customer_id']);
     $productTitle = (string) ($sub['product_name'] ?? 'Assinatura') . ($quantity > 1 ? ' (x' . $quantity . ')' : '');
 }
