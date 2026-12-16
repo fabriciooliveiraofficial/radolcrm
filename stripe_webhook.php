@@ -413,7 +413,7 @@ function handleChargeRefunded(Database $db, array $charge): bool
     }
 
     $payment = $db->fetch(
-        'SELECT id, subscription_id, status, amount, currency, notes
+        'SELECT id, subscription_id, status, amount, currency, renewal_start_date, renewal_end_date, notes
          FROM payments
          WHERE (stripe_charge_id = ? AND ? <> \'\')
             OR (stripe_payment_intent_id = ? AND ? <> \'\')
@@ -435,6 +435,23 @@ function handleChargeRefunded(Database $db, array $charge): bool
         );
         $subId = (int) ($payment['subscription_id'] ?? 0);
         if ($subId > 0) {
+            $prevBillingDate = trim((string) ($payment['renewal_start_date'] ?? ''));
+            if ($prevBillingDate === '') {
+                $prevBillingDate = (string) ($db->value(
+                    "SELECT COALESCE(renewal_end_date, due_date)
+                     FROM payments
+                     WHERE subscription_id = ? AND id < ? AND status = 'paid'
+                     ORDER BY id DESC LIMIT 1",
+                    [$subId, (int) $payment['id']]
+                ) ?: '');
+            }
+            if ($prevBillingDate !== '') {
+                $db->query(
+                    'UPDATE subscriptions SET next_billing_date = ? WHERE id = ?',
+                    [$prevBillingDate, $subId]
+                );
+            }
+
             $db->insert(
                 'INSERT INTO subscription_events (subscription_id, payment_id, user_id, event_type, event_date, summary, details) VALUES (?, ?, NULL, ?, ?, ?, ?)',
                 [
@@ -443,7 +460,12 @@ function handleChargeRefunded(Database $db, array $charge): bool
                     'refund',
                     date('Y-m-d'),
                     'Estorno confirmado via webhook Stripe',
-                    json_encode(['stripe_charge_id' => $chargeId, 'amount' => (float) $payment['amount'], 'currency' => (string) $payment['currency']], JSON_UNESCAPED_UNICODE),
+                    json_encode([
+                        'stripe_charge_id' => $chargeId,
+                        'amount' => (float) $payment['amount'],
+                        'currency' => (string) $payment['currency'],
+                        'reverted_next_billing_date' => $prevBillingDate !== '' ? $prevBillingDate : null,
+                    ], JSON_UNESCAPED_UNICODE),
                 ]
             );
         }

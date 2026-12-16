@@ -556,7 +556,7 @@ final class StripeService
     public function refundPayment(int $paymentId, ?string $reason = null): array
     {
         $payment = $this->db->fetch(
-            'SELECT id, subscription_id, status, amount, currency, stripe_invoice_id, stripe_payment_intent_id, stripe_charge_id, notes
+            'SELECT id, subscription_id, status, amount, currency, stripe_invoice_id, stripe_payment_intent_id, stripe_charge_id, renewal_start_date, renewal_end_date, notes
              FROM payments
              WHERE id = ?',
             [$paymentId]
@@ -628,6 +628,23 @@ final class StripeService
 
             $subId = (int) ($payment['subscription_id'] ?? 0);
             if ($subId > 0) {
+                $prevBillingDate = trim((string) ($payment['renewal_start_date'] ?? ''));
+                if ($prevBillingDate === '') {
+                    $prevBillingDate = (string) ($db->value(
+                        "SELECT COALESCE(renewal_end_date, due_date)
+                         FROM payments
+                         WHERE subscription_id = ? AND id < ? AND status = 'paid'
+                         ORDER BY id DESC LIMIT 1",
+                        [$subId, $paymentId]
+                    ) ?: '');
+                }
+                if ($prevBillingDate !== '') {
+                    $db->query(
+                        'UPDATE subscriptions SET next_billing_date = ? WHERE id = ?',
+                        [$prevBillingDate, $subId]
+                    );
+                }
+
                 $db->insert(
                     'INSERT INTO subscription_events (subscription_id, payment_id, user_id, event_type, event_date, summary, details) VALUES (?, ?, NULL, ?, ?, ?, ?)',
                     [
@@ -636,7 +653,12 @@ final class StripeService
                         'refund',
                         date('Y-m-d'),
                         'Estorno processado via Stripe (' . $refundId . ')',
-                        json_encode(['stripe_refund_id' => $refundId, 'amount' => (float) $payment['amount'], 'currency' => (string) $payment['currency']], JSON_UNESCAPED_UNICODE),
+                        json_encode([
+                            'stripe_refund_id' => $refundId,
+                            'amount' => (float) $payment['amount'],
+                            'currency' => (string) $payment['currency'],
+                            'reverted_next_billing_date' => $prevBillingDate !== '' ? $prevBillingDate : null,
+                        ], JSON_UNESCAPED_UNICODE),
                     ]
                 );
             }

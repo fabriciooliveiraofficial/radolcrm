@@ -28,8 +28,21 @@ $rawLedger = $db->fetchAll("SELECT * FROM (
  LEFT JOIN subscriptions s ON s.id=p.subscription_id
  LEFT JOIN products pr ON pr.id=s.product_id
  LEFT JOIN business_units bu ON bu.id=p.business_unit_id
- WHERE p.status='paid'{$buConditionPayment}
+ WHERE p.status IN ('paid','refunded'){$buConditionPayment}
    AND (CASE WHEN p.currency='USD' THEN COALESCE(p.settlement_date,p.payment_date) ELSE p.payment_date END) BETWEEN ? AND ?
+ UNION ALL
+ SELECT CONCAT('refund-',p.id) row_id,'refund' source,p.id,
+        DATE(COALESCE(p.updated_at,p.payment_date)) entry_date,
+        'out' direction,CONCAT('Estorno · ',COALESCE(pr.name,p.description,CONCAT('Pagamento · ',c.name))) raw_title,c.name subtitle,
+        p.net_brl amount_brl,p.currency,p.amount original_amount,'refunded' status,
+        bu.name bu_name, bu.icon bu_icon, bu.color bu_color
+ FROM payments p
+ JOIN clients c ON c.id=p.client_id
+ LEFT JOIN subscriptions s ON s.id=p.subscription_id
+ LEFT JOIN products pr ON pr.id=s.product_id
+ LEFT JOIN business_units bu ON bu.id=p.business_unit_id
+ WHERE p.status='refunded'{$buConditionPayment}
+   AND DATE(COALESCE(p.updated_at,p.payment_date)) BETWEEN ? AND ?
  UNION ALL
  SELECT CONCAT('expense-',e.id),'expense',e.id,e.payment_date,'out',
         e.description raw_title,CONCAT_WS(' · ',e.supplier,COALESCE(cat.name, e.category)) subtitle,
@@ -48,8 +61,8 @@ $rawLedger = $db->fetchAll("SELECT * FROM (
  LEFT JOIN categories cat ON cat.id=x.category_id
  LEFT JOIN business_units bu ON bu.id=x.business_unit_id
  WHERE x.entry_date BETWEEN ? AND ?{$buConditionCash}
- ) ledger ORDER BY entry_date ASC, CASE source WHEN 'cash' THEN 1 WHEN 'expense' THEN 2 ELSE 3 END, id ASC",
- [$from, $to, $from, $to, $from, $to]
+ ) ledger ORDER BY entry_date ASC, CASE source WHEN 'cash' THEN 1 WHEN 'expense' THEN 2 WHEN 'payment' THEN 3 ELSE 4 END, id ASC",
+ [$from, $to, $from, $to, $from, $to, $from, $to]
 );
 
 $running = $openingBalance;
@@ -78,7 +91,7 @@ if ($search !== '') {
     $searchLower = mb_strtolower($search);
     $filtered = [];
     foreach ($computedLedger as $item) {
-        $sourceLabel = ['payment' => 'Pagamento', 'expense' => 'Gasto / investimento', 'cash' => 'Avulso'][$item['source']] ?? '';
+        $sourceLabel = ['payment' => 'Pagamento', 'refund' => 'Estorno', 'expense' => 'Gasto / investimento', 'cash' => 'Avulso'][$item['source']] ?? '';
         $directionLabel = $item['direction'] === 'in' ? 'Entrada' : 'Saída';
         $haystack = mb_strtolower(implode(' ', [
             $item['row_id'], $item['source'], $sourceLabel, $item['entry_date'], date_br($item['entry_date']),
@@ -198,7 +211,7 @@ $showForm = isset($_GET['new']) || $edit;
                                 <?php endif; ?>
                             </td>
                             <td>
-                                <span class="badge muted"><?= ['payment' => 'Pagamento', 'expense' => 'Gasto / investimento', 'cash' => 'Avulso'][$item['source']] ?></span>
+                                <span class="badge <?= $item['source'] === 'refund' ? 'danger' : 'muted' ?>"><?= ['payment' => 'Pagamento', 'refund' => 'Estorno', 'expense' => 'Gasto / investimento', 'cash' => 'Avulso'][$item['source']] ?></span>
                             </td>
                             <td><?= date_br($item['entry_date']) ?></td>
                             <td><?= money($item['original_amount'], $item['currency']) ?></td>

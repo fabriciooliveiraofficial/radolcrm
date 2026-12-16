@@ -8,7 +8,7 @@ use App\Core\Database;
 
 final class MigrationService
 {
-    private const VERSION = 23;
+    private const VERSION = 24;
 
     public function __construct(private readonly Database $db)
     {
@@ -1358,6 +1358,18 @@ final class MigrationService
             }
             $this->db->query(
                 "UPDATE subscriptions SET portal_token = LOWER(SHA2(CONCAT(id, '-', UUID(), '-', RAND()), 256)) WHERE portal_token IS NULL OR portal_token = ''"
+            );
+        }
+
+        if ($version < 24) {
+            $this->db->query(
+                "UPDATE subscriptions s
+                 JOIN payments p ON p.subscription_id = s.id
+                 SET s.next_billing_date = p.renewal_start_date
+                 WHERE p.status = 'refunded'
+                   AND p.renewal_start_date IS NOT NULL
+                   AND p.renewal_end_date IS NOT NULL
+                   AND s.next_billing_date = p.renewal_end_date"
             );
         }
 
