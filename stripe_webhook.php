@@ -646,26 +646,70 @@ function handleChargeRefunded(Database $db, array $charge): bool
     }
 
     $payment = $db->fetch(
-        'SELECT id, subscription_id, status, amount, currency, renewal_start_date, renewal_end_date, notes
+        "SELECT id, business_unit_id, subscription_id, client_id, category_id, description,
+                status, amount, base_amount, currency, exchange_rate, exchange_rate_source,
+                amount_brl, net_brl, payment_method, renewal_start_date, renewal_end_date, notes
          FROM payments
-         WHERE (stripe_charge_id = ? AND ? <> \'\')
-            OR (stripe_payment_intent_id = ? AND ? <> \'\')
-         LIMIT 1',
+         WHERE status = 'paid'
+           AND ((stripe_charge_id = ? AND ? <> '') OR (stripe_payment_intent_id = ? AND ? <> ''))
+         ORDER BY id DESC LIMIT 1",
         [$chargeId, $chargeId, $paymentIntentId, $paymentIntentId]
     );
-    if (!$payment || (string) ($payment['status'] ?? '') === 'refunded') {
+    if (!$payment || str_contains((string) ($payment['notes'] ?? ''), '[Estornado')) {
         return true;
     }
 
-    $noteLine = '[Estorno confirmado via webhook Stripe em ' . date('d/m/Y H:i') . ']';
+    $noteLine = '[Estornado via webhook Stripe em ' . date('d/m/Y H:i') . ']';
     $existingNotes = trim((string) ($payment['notes'] ?? ''));
     $updatedNotes = $existingNotes !== '' ? ($existingNotes . "\n" . $noteLine) : $noteLine;
+    $today = date('Y-m-d');
+    $origDesc = trim((string) ($payment['description'] ?? 'Pagamento Stripe'));
+    $refundDesc = mb_substr('Estorno: ' . $origDesc, 0, 190);
 
-    $db->transaction(static function (Database $db) use ($payment, $updatedNotes, $chargeId): void {
+    $db->transaction(static function (Database $db) use ($payment, $updatedNotes, $chargeId, $paymentIntentId, $today, $refundDesc): void {
         $db->query(
-            "UPDATE payments SET status = 'refunded', notes = ? WHERE id = ?",
+            'UPDATE payments SET notes = ? WHERE id = ?',
             [$updatedNotes, (int) $payment['id']]
         );
+
+        $refundPaymentId = $db->insert(
+            "INSERT INTO payments (
+                business_unit_id, subscription_id, client_id, category_id, description,
+                amount, base_amount, currency, exchange_rate, exchange_rate_source,
+                amount_brl, fee_amount, fee_brl, net_brl, status,
+                due_date, payment_date, settlement_date, payment_method, external_reference,
+                stripe_invoice_id, stripe_payment_intent_id, stripe_charge_id, notes
+             ) VALUES (
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, 0.00, 0.00, ?, 'refunded',
+                ?, ?, ?, ?, ?,
+                NULL, ?, ?, ?
+             )",
+            [
+                $payment['business_unit_id'] ?: null,
+                $payment['subscription_id'] ?: null,
+                (int) $payment['client_id'],
+                $payment['category_id'] ?: null,
+                $refundDesc,
+                (float) $payment['amount'],
+                (float) ($payment['base_amount'] ?? $payment['amount']),
+                (string) $payment['currency'],
+                (float) ($payment['exchange_rate'] ?? 1.0),
+                (string) ($payment['exchange_rate_source'] ?? ''),
+                (float) $payment['amount_brl'],
+                (float) $payment['net_brl'],
+                $today,
+                $today,
+                $today,
+                (string) ($payment['payment_method'] ?: 'Stripe'),
+                $chargeId !== '' ? $chargeId : $paymentIntentId,
+                $paymentIntentId !== '' ? $paymentIntentId : null,
+                $chargeId !== '' ? $chargeId : null,
+                'Estorno do pagamento #' . (int) $payment['id'] . ' confirmado via webhook Stripe.',
+            ]
+        );
+
         $subId = (int) ($payment['subscription_id'] ?? 0);
         if ($subId > 0) {
             $prevBillingDate = trim((string) ($payment['renewal_start_date'] ?? ''));
@@ -689,12 +733,13 @@ function handleChargeRefunded(Database $db, array $charge): bool
                 'INSERT INTO subscription_events (subscription_id, payment_id, user_id, event_type, event_date, summary, details) VALUES (?, ?, NULL, ?, ?, ?, ?)',
                 [
                     $subId,
-                    (int) $payment['id'],
+                    $refundPaymentId,
                     'refund',
-                    date('Y-m-d'),
+                    $today,
                     'Estorno confirmado via webhook Stripe',
                     json_encode([
                         'stripe_charge_id' => $chargeId,
+                        'original_payment_id' => (int) $payment['id'],
                         'amount' => (float) $payment['amount'],
                         'currency' => (string) $payment['currency'],
                         'reverted_next_billing_date' => $prevBillingDate !== '' ? $prevBillingDate : null,

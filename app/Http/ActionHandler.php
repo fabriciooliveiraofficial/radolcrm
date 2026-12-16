@@ -69,6 +69,7 @@ final class ActionHandler
                 'delete_expense' => $this->deleteExpense(),
                 'save_cash' => $this->saveCash(),
                 'delete_cash' => $this->deleteCash(),
+                'reset_cash_flow' => $this->resetCashFlow(),
                 'refresh_rate' => $this->refreshRate(),
                 'reset_dashboard_card' => $this->resetDashboardCard(),
                 'save_settings' => $this->saveSettings(),
@@ -1545,6 +1546,21 @@ final class ActionHandler
         $this->db->query('DELETE FROM cash_entries WHERE id=?', [$id]);
         audit($this->db, 'delete', 'cash_entry', $id);
         Flash::add('success', 'Movimentação excluída.');
+        return $this->returnUrl('?page=cash');
+    }
+
+    private function resetCashFlow(): string
+    {
+        $this->auth->requireAdmin();
+        $this->db->transaction(static function (Database $db): void {
+            $db->query('DELETE FROM cash_entries');
+            $db->query('DELETE FROM payments');
+            $db->query('DELETE FROM expenses');
+            $db->query("UPDATE settings SET setting_value = '0' WHERE setting_key = 'initial_balance_brl'");
+            $db->query("DELETE FROM settings WHERE setting_key LIKE 'dashboard_reset_%'");
+        });
+        audit($this->db, 'reset_cash_flow', 'cash', 0);
+        Flash::add('success', 'Fluxo de caixa zerado com sucesso! Clientes e assinaturas foram preservados.');
         return $this->returnUrl('?page=cash');
     }
 

@@ -22,6 +22,7 @@ $rawLedger = $db->fetchAll("SELECT * FROM (
         (CASE WHEN p.currency='USD' THEN COALESCE(p.settlement_date,p.payment_date) ELSE p.payment_date END) entry_date,
         'in' direction,COALESCE(pr.name,p.description,CONCAT('Pagamento · ',c.name)) raw_title,c.name subtitle,
         p.net_brl amount_brl,p.currency,p.amount original_amount,p.status,
+        COALESCE(NULLIF(p.payment_method,''), NULLIF(s.payment_method,''), '') payment_method,
         bu.name bu_name, bu.icon bu_icon, bu.color bu_color
  FROM payments p
  JOIN clients c ON c.id=p.client_id
@@ -35,6 +36,7 @@ $rawLedger = $db->fetchAll("SELECT * FROM (
         DATE(COALESCE(p.updated_at,p.payment_date)) entry_date,
         'out' direction,CONCAT('Estorno · ',COALESCE(pr.name,p.description,CONCAT('Pagamento · ',c.name))) raw_title,c.name subtitle,
         p.net_brl amount_brl,p.currency,p.amount original_amount,'refunded' status,
+        COALESCE(NULLIF(p.payment_method,''), NULLIF(s.payment_method,''), '') payment_method,
         bu.name bu_name, bu.icon bu_icon, bu.color bu_color
  FROM payments p
  JOIN clients c ON c.id=p.client_id
@@ -46,7 +48,7 @@ $rawLedger = $db->fetchAll("SELECT * FROM (
  UNION ALL
  SELECT CONCAT('expense-',e.id),'expense',e.id,e.payment_date,'out',
         e.description raw_title,CONCAT_WS(' · ',e.supplier,COALESCE(cat.name, e.category)) subtitle,
-        e.amount_brl,e.currency,e.amount,e.status,
+        e.amount_brl,e.currency,e.amount,e.status,'' payment_method,
         bu.name bu_name, bu.icon bu_icon, bu.color bu_color
  FROM expenses e
  LEFT JOIN categories cat ON cat.id=e.category_id
@@ -55,7 +57,7 @@ $rawLedger = $db->fetchAll("SELECT * FROM (
  UNION ALL
  SELECT CONCAT('cash-',x.id),'cash',x.id,x.entry_date,x.direction,
         x.description raw_title,COALESCE(cat.name, x.category) subtitle,
-        x.amount_brl,x.currency,x.amount,'paid',
+        x.amount_brl,x.currency,x.amount,'paid','' payment_method,
         bu.name bu_name, bu.icon bu_icon, bu.color bu_color
  FROM cash_entries x
  LEFT JOIN categories cat ON cat.id=x.category_id
@@ -95,7 +97,7 @@ if ($search !== '') {
         $directionLabel = $item['direction'] === 'in' ? 'Entrada' : 'Saída';
         $haystack = mb_strtolower(implode(' ', [
             $item['row_id'], $item['source'], $sourceLabel, $item['entry_date'], date_br($item['entry_date']),
-            $item['direction'], $directionLabel, $item['title'], $item['subtitle'], $item['bu_name'] ?? '',
+            $item['direction'], $directionLabel, $item['title'], $item['subtitle'], $item['payment_method'] ?? '', $item['bu_name'] ?? '',
             $item['amount_brl'], str_replace('.', ',', (string) $item['amount_brl']),
             $item['currency'], $item['original_amount'], str_replace('.', ',', (string) $item['original_amount']), $item['status']
         ]));
@@ -155,7 +157,17 @@ $showForm = isset($_GET['new']) || $edit;
         <span class="live-filter-indicator" data-live-filter-indicator aria-live="polite">Busca automática</span>
     </form>
     <?php if ($auth->canWrite()): ?>
-        <a class="button primary" href="?page=cash&new=1<?= $buFilter ? '&bu=' . (int)$buFilter : '' ?>">＋ Movimento avulso</a>
+        <div style="display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center;">
+            <?php if ($auth->isAdmin()): ?>
+                <form method="post" style="margin:0;" data-confirm="ATENÇÃO: Isso apagará TODOS os lançamentos de caixa, pagamentos e gastos para começar do zero absoluto. Clientes e assinaturas serão preservados. Deseja continuar?">
+                    <?= csrf_field() ?>
+                    <input type="hidden" name="action" value="reset_cash_flow">
+                    <input type="hidden" name="_return" value="?page=cash<?= $buFilter ? '&bu=' . (int)$buFilter : '' ?>">
+                    <button type="submit" class="button ghost" style="color:#ef4444;border-color:rgba(239,68,68,0.35);">🗑 Zerar Fluxo de Caixa</button>
+                </form>
+            <?php endif; ?>
+            <a class="button primary" href="?page=cash&new=1<?= $buFilter ? '&bu=' . (int)$buFilter : '' ?>">＋ Movimento avulso</a>
+        </div>
     <?php endif; ?>
 </section>
 
@@ -195,8 +207,8 @@ $showForm = isset($_GET['new']) || $edit;
                                     </span>
                                     <span>
                                         <b><?= h($item['title']) ?></b>
-                                        <?php if (!empty($item['subtitle'])): ?>
-                                            <small><?= h($item['subtitle']) ?></small>
+                                        <?php if (!empty($item['subtitle']) || !empty($item['payment_method'])): ?>
+                                            <small><?= h($item['subtitle'] ?? '') ?><?php if (!empty($item['payment_method'])): ?><?= !empty($item['subtitle']) ? ' · ' : '' ?><b><?= h($item['payment_method']) ?></b><?php endif; ?></small>
                                         <?php endif; ?>
                                     </span>
                                 </div>

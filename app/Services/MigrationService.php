@@ -8,7 +8,7 @@ use App\Core\Database;
 
 final class MigrationService
 {
-    private const VERSION = 25;
+    private const VERSION = 26;
 
     public function __construct(private readonly Database $db)
     {
@@ -1388,6 +1388,60 @@ final class MigrationService
             }
             if (!$this->columnExists('payments', 'stripe_fee_passthrough')) {
                 $this->optionalDdl("ALTER TABLE payments ADD COLUMN stripe_fee_passthrough TINYINT(1) NULL AFTER payment_link");
+            }
+        }
+
+        if ($version < 26) {
+            $legacyRefunds = $this->db->fetchAll(
+                "SELECT * FROM payments WHERE status = 'refunded' AND stripe_invoice_id IS NOT NULL"
+            );
+            foreach ($legacyRefunds as $ref) {
+                $invId = (string) $ref['stripe_invoice_id'];
+                $this->db->query('UPDATE payments SET stripe_invoice_id = NULL WHERE id = ?', [(int) $ref['id']]);
+                $this->db->insert(
+                    "INSERT INTO payments (
+                        business_unit_id, subscription_id, client_id, category_id, description,
+                        amount, base_amount, currency, exchange_rate, exchange_rate_source,
+                        amount_brl, fee_amount, fee_brl, net_brl, status,
+                        due_date, payment_date, settlement_date, payment_method, external_reference,
+                        stripe_invoice_id, stripe_payment_intent_id, stripe_charge_id,
+                        renewal_start_date, renewal_end_date, notes
+                     ) VALUES (
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, 'paid',
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?,
+                        ?, ?, ?
+                     )",
+                    [
+                        $ref['business_unit_id'] ?: null,
+                        $ref['subscription_id'] ?: null,
+                        (int) $ref['client_id'],
+                        $ref['category_id'] ?: null,
+                        $ref['description'],
+                        (float) $ref['amount'],
+                        (float) ($ref['base_amount'] ?? $ref['amount']),
+                        (string) $ref['currency'],
+                        (float) ($ref['exchange_rate'] ?? 1.0),
+                        $ref['exchange_rate_source'],
+                        (float) $ref['amount_brl'],
+                        (float) ($ref['fee_amount'] ?? 0.0),
+                        (float) ($ref['fee_brl'] ?? 0.0),
+                        (float) $ref['net_brl'],
+                        $ref['due_date'],
+                        $ref['payment_date'],
+                        $ref['settlement_date'],
+                        $ref['payment_method'] ?: 'Stripe',
+                        $ref['external_reference'],
+                        $invId,
+                        $ref['stripe_payment_intent_id'],
+                        $ref['stripe_charge_id'],
+                        $ref['renewal_start_date'],
+                        $ref['renewal_end_date'],
+                        trim((string) ($ref['notes'] ?? '')) . "\n[Estornado — histórico preservado]",
+                    ]
+                );
             }
         }
 
