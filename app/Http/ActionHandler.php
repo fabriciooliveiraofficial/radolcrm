@@ -1094,7 +1094,8 @@ final class ActionHandler
                     throw new RuntimeException('A renovação automática deve cobrir entre 1 e 24 meses.');
                 }
                 $renewalDays = 0;
-                $renewalEndDate = $this->addCalendarMonths($receiptDate, $renewalMonths);
+                $renewalAnchor = ($dueDate !== '' && $dueDate >= $receiptDate) ? $dueDate : $receiptDate;
+                $renewalEndDate = $this->addCalendarMonths($renewalAnchor, $renewalMonths);
             }
             $baseAmount = normalize_decimal($posted['base_amount'] ?? 0);
             $paymentDiscount = max(0, normalize_decimal($posted['payment_discount'] ?? 0));
@@ -2129,7 +2130,8 @@ final class ActionHandler
         if ($renewalMode !== 'date' || $renewalEndDate === '' || $renewalEndDate <= $receiptDate) {
             $renewalMode = 'months';
             $renewalDays = 0;
-            $renewalEndDate = $this->addCalendarMonths($receiptDate, $renewalMonths);
+            $renewalAnchor = ($dueDate !== '' && $dueDate >= $receiptDate) ? $dueDate : $receiptDate;
+            $renewalEndDate = $this->addCalendarMonths($renewalAnchor, $renewalMonths);
         } else {
             [$renewalMonths, $renewalDays] = $this->renewalPeriodBetween($receiptDate, $renewalEndDate);
         }

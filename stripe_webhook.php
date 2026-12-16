@@ -488,11 +488,26 @@ function handleInvoicePaid(Database $db, StripeService $stripe, array $invoice):
 
     $netBrl = round(max(0.0, $amountBrl - $feeBrl), 2);
 
-    $periodStartTs = (int) ($invoice['lines']['data'][0]['period']['start'] ?? 0);
-    $periodEndTs = (int) ($invoice['lines']['data'][0]['period']['end'] ?? 0);
-    $renewalStartDate = $periodStartTs > 0 ? date('Y-m-d', $periodStartTs) : $paymentDate;
-    $renewalEndDate = $periodEndTs > 0 ? date('Y-m-d', $periodEndTs) : null;
-    $nextBillingDate = $renewalEndDate ?? $sub['next_billing_date'];
+    $currentDue = trim((string) ($sub['next_billing_date'] ?? ''));
+    $anchorDate = ($currentDue !== '' && $currentDue >= $paymentDate) ? $currentDue : $paymentDate;
+    $cycleMonths = match ((string) ($sub['billing_cycle'] ?? 'monthly')) {
+        'quarterly' => 3,
+        'semiannual' => 6,
+        'annual' => 12,
+        default => 1,
+    };
+    $anchorDt = new DateTimeImmutable($anchorDate);
+    $anchorDay = (int) $anchorDt->format('d');
+    $targetMonth = $anchorDt->modify('first day of this month')->modify('+' . $cycleMonths . ' months');
+    $lastDayOfTargetMonth = (int) $targetMonth->format('t');
+    $nextBillingDate = $targetMonth->setDate(
+        (int) $targetMonth->format('Y'),
+        (int) $targetMonth->format('m'),
+        min($anchorDay, $lastDayOfTargetMonth)
+    )->format('Y-m-d');
+
+    $renewalStartDate = $currentDue !== '' ? $currentDue : $paymentDate;
+    $renewalEndDate = $nextBillingDate;
 
     $description = 'Assinatura Stripe: ' . (string) ($sub['product_name'] ?? ('#' . $sub['id']));
 
@@ -826,7 +841,7 @@ function handleSubscriptionSyncEvent(Database $db, string $eventType, array $str
 
 function findSubscriptionForWebhook(Database $db, int $crmSubId, string $stripeSubId): ?array
 {
-    $sql = 'SELECT s.*, p.name AS product_name, p.business_unit_id, p.category_id
+    $sql = 'SELECT s.*, p.name AS product_name, p.billing_cycle, p.business_unit_id, p.category_id
             FROM subscriptions s
             INNER JOIN products p ON p.id = s.product_id
             WHERE ';
