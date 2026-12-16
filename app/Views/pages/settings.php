@@ -1,7 +1,7 @@
 <?php
 $currentRate=$rates->current();$history=$rates->history(10);$users=$db->fetchAll('SELECT id,name,email,role,active,last_login_at FROM users ORDER BY created_at');$logs=$db->fetchAll('SELECT a.*,u.name user_name FROM audit_logs a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.created_at DESC LIMIT 12');$user=$auth->user();
 ?>
-<div class="settings-layout"><nav class="settings-nav"><a href="#company">Empresa</a><a href="#exchange">Câmbio</a><a href="#automation">Automações</a><?php if($auth->isAdmin()): ?><a href="#stripe">Stripe</a><?php endif; ?><a href="#profile">Meu perfil</a><?php if($auth->isAdmin()): ?><a href="#users">Usuários</a><a href="#audit">Auditoria</a><?php endif; ?></nav><div class="settings-content">
+<div class="settings-layout"><nav class="settings-nav"><a href="#company">Empresa</a><a href="#exchange">Câmbio</a><a href="#automation">Automações</a><?php if($auth->isAdmin()): ?><a href="#stripe">Stripe</a><a href="#telegram">Telegram</a><?php endif; ?><a href="#profile">Meu perfil</a><?php if($auth->isAdmin()): ?><a href="#users">Usuários</a><a href="#audit">Auditoria</a><?php endif; ?></nav><div class="settings-content">
 <section class="card settings-card" id="company"><div class="settings-heading"><span class="settings-icon">⌂</span><div><p class="eyebrow">ORGANIZAÇÃO</p><h2>Empresa e caixa</h2><p>Informações básicas usadas nos relatórios.</p></div></div><?php if($auth->isAdmin()): ?><form method="post" class="form-grid"><?= csrf_field() ?><input type="hidden" name="action" value="save_settings"><label class="span-2">Nome da empresa<input name="company_name" required value="<?= h(setting($db,'company_name','Minha Empresa')) ?>"></label><label>Saldo inicial em BRL<input name="initial_balance_brl" type="number" step="0.01" value="<?= decimal_input(setting($db,'initial_balance_brl',0)) ?>"><small>Saldo anterior ao primeiro lançamento.</small></label><label>Intervalo do cache (minutos)<input name="exchange_cache_minutes" type="number" min="60" max="1440" value="<?= (int)setting($db,'exchange_cache_minutes',720) ?>"><small>Recomendado: 720 minutos.</small></label><input type="hidden" name="manual_exchange_rate" value="<?= h(setting($db,'manual_exchange_rate',5.5)) ?>"><footer class="span-2"><button class="button primary">Salvar empresa</button></footer></form><?php else: ?><dl class="summary-list"><div><dt>Empresa</dt><dd><?= h(setting($db,'company_name')) ?></dd></div><div><dt>Saldo inicial</dt><dd><?= money(setting($db,'initial_balance_brl')) ?></dd></div></dl><?php endif; ?></section>
 <section class="card settings-card" id="exchange"><div class="settings-heading"><span class="settings-icon">$</span><div><p class="eyebrow">USD → BRL</p><h2>Cotação diária do dólar</h2><p>Frankfurter open source, sem cadastro ou chave de API.</p></div><div class="current-rate"><small>ÚLTIMA COTAÇÃO DIÁRIA</small><b>US$ 1 = <?= money($currentRate['bid']) ?></b><span><?= date_br($currentRate['quoted_at']) ?></span></div></div><div class="provider-note"><b>Frankfurter</b><span>Fonte diária institucional · sem chave · histórico por data de resgate</span></div><?php if($auth->isAdmin()): ?><form method="post" class="form-grid"><?= csrf_field() ?><input type="hidden" name="action" value="save_settings"><input type="hidden" name="company_name" value="<?= h(setting($db,'company_name')) ?>"><input type="hidden" name="initial_balance_brl" value="<?= h(setting($db,'initial_balance_brl',0)) ?>"><input type="hidden" name="exchange_cache_minutes" value="<?= h(setting($db,'exchange_cache_minutes',720)) ?>"><label class="span-2">Taxa manual de segurança<input name="manual_exchange_rate" type="number" step="0.000001" min="0.01" value="<?= h(setting($db,'manual_exchange_rate',5.5)) ?>"><small>Usada somente se a fonte diária estiver indisponível e não existir cotação salva.</small></label><footer class="span-2"><button class="button primary">Salvar fallback</button></footer></form><form method="post" class="rate-refresh"><?= csrf_field() ?><input type="hidden" name="action" value="refresh_rate"><input type="hidden" name="_return" value="?page=settings#exchange"><button class="button secondary">↻ Atualizar cotação diária</button></form><?php endif; ?><details class="rate-history"><summary>Ver últimas cotações</summary><div class="table-wrap"><table><thead><tr><th>Data</th><th>Compra</th><th>Venda</th><th>Fonte</th></tr></thead><tbody><?php foreach($history as $row): ?><tr><td><?= date_br($row['quoted_at']) ?></td><td><?= number_format($row['bid'],4,',','.') ?></td><td><?= number_format($row['ask'],4,',','.') ?></td><td><?= h($row['source']) ?></td></tr><?php endforeach; ?></tbody></table></div></details></section>
 <section class="card settings-card" id="automation">
@@ -288,6 +288,78 @@ $currentRate=$rates->current();$history=$rates->history(10);$users=$db->fetchAll
     recalc();
 })();
 </script>
+<?php
+    $tg = (new \App\Services\TelegramService($db))->getSettings();
+    $tgHasToken = trim($tg['telegram_bot_token']) !== '';
+    $tgEnabled = $tg['telegram_enabled'] === '1';
+    $tgReady = $tgEnabled && $tgHasToken && trim($tg['telegram_chat_id']) !== '';
+?>
+<section class="card settings-card" id="telegram">
+    <div class="settings-heading">
+        <span class="settings-icon">✈</span>
+        <div>
+            <p class="eyebrow">NOTIFICAÇÕES EM TEMPO REAL</p>
+            <h2>Telegram · Alertas de pagamentos</h2>
+            <p>Receba mensagens detalhadas a cada pagamento aprovado, falha, recusa, estorno, contestação ou mudança de assinatura.</p>
+        </div>
+        <span class="badge <?= $tgReady ? 'success' : 'muted' ?>"><?= $tgReady ? 'Ativo' : 'Desativado' ?></span>
+    </div>
+
+    <div style="background: rgba(14, 165, 233, 0.08); border: 1px solid rgba(14, 165, 233, 0.28); border-radius: 8px; padding: 0.9rem 1rem; margin-bottom: 1.25rem; font-size: 0.86rem; line-height: 1.45;">
+        <strong style="display:block;margin-bottom:0.35rem;">Como configurar (2 minutos)</strong>
+        <ol style="margin:0;padding-left:1.2rem;display:flex;flex-direction:column;gap:0.25rem;">
+            <li>No Telegram, abra <b>@BotFather</b>, envie <code>/newbot</code> e copie o <b>token</b> do bot.</li>
+            <li>Cole o token abaixo e clique em <b>Salvar</b>.</li>
+            <li>Abra o seu bot no Telegram e envie <code>/start</code> (para grupo/canal: adicione o bot e envie uma mensagem).</li>
+            <li>Clique em <b>Detectar Chat ID</b>, ative as notificações e envie uma <b>mensagem de teste</b>.</li>
+        </ol>
+    </div>
+
+    <form method="post" class="form-grid">
+        <?= csrf_field() ?>
+        <input type="hidden" name="action" value="save_telegram_settings">
+        <input type="hidden" name="_return" value="?page=settings#telegram">
+
+        <label style="display:flex;align-items:center;gap:0.6rem;cursor:pointer;" class="span-2">
+            <input type="checkbox" name="telegram_enabled" value="1" <?= $tgEnabled ? 'checked' : '' ?> style="width:auto;">
+            <span><b>Ativar notificações no Telegram</b><small style="display:block;">Quando desligado, nenhuma mensagem é enviada.</small></span>
+        </label>
+
+        <label>
+            Token do Bot
+            <input name="telegram_bot_token" type="password" value="" autocomplete="new-password" placeholder="<?= $tgHasToken ? 'Configurado — deixe em branco para manter' : '123456789:AAxxxxxxxxxxxxxxxx' ?>">
+            <small>Armazenado no servidor; nunca exibido após salvo.</small>
+        </label>
+
+        <label>
+            Chat ID (usuário, grupo ou canal)
+            <input name="telegram_chat_id" value="<?= h($tg['telegram_chat_id']) ?>" autocomplete="off" placeholder="Ex.: 123456789 ou -1001234567890">
+            <small>Use o botão “Detectar Chat ID” para preencher automaticamente.</small>
+        </label>
+
+        <div class="span-2" style="border-top:1px solid rgba(255,255,255,0.08);padding-top:1rem;">
+            <p class="eyebrow" style="margin-bottom:0.5rem;">O QUE NOTIFICAR</p>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:0.6rem;">
+                <label style="display:flex;gap:0.55rem;align-items:flex-start;cursor:pointer;"><input type="checkbox" name="telegram_notify_success" value="1" <?= $tg['telegram_notify_success'] === '1' ? 'checked' : '' ?> style="width:auto;margin-top:3px;"><span>✅ <b>Pagamentos aprovados</b><small style="display:block;">Novas assinaturas, renovações, cobranças únicas e lançamentos manuais.</small></span></label>
+                <label style="display:flex;gap:0.55rem;align-items:flex-start;cursor:pointer;"><input type="checkbox" name="telegram_notify_failure" value="1" <?= $tg['telegram_notify_failure'] === '1' ? 'checked' : '' ?> style="width:auto;margin-top:3px;"><span>❌ <b>Falhas e recusas</b><small style="display:block;">Cartão recusado, erro, 3D Secure pendente, motivo e nova tentativa.</small></span></label>
+                <label style="display:flex;gap:0.55rem;align-items:flex-start;cursor:pointer;"><input type="checkbox" name="telegram_notify_refund" value="1" <?= $tg['telegram_notify_refund'] === '1' ? 'checked' : '' ?> style="width:auto;margin-top:3px;"><span>↩️ <b>Estornos</b><small style="display:block;">Reembolsos totais ou parciais.</small></span></label>
+                <label style="display:flex;gap:0.55rem;align-items:flex-start;cursor:pointer;"><input type="checkbox" name="telegram_notify_subscription" value="1" <?= $tg['telegram_notify_subscription'] === '1' ? 'checked' : '' ?> style="width:auto;margin-top:3px;"><span>⚠️ <b>Assinaturas</b><small style="display:block;">Cancelamento, atraso, pausa ou cancelamento agendado.</small></span></label>
+                <label style="display:flex;gap:0.55rem;align-items:flex-start;cursor:pointer;"><input type="checkbox" name="telegram_notify_other" value="1" <?= $tg['telegram_notify_other'] === '1' ? 'checked' : '' ?> style="width:auto;margin-top:3px;"><span>🚨 <b>Outros alertas</b><small style="display:block;">Contestações (chargeback), checkouts expirados e pendências.</small></span></label>
+            </div>
+        </div>
+
+        <footer class="span-2" style="display:flex;gap:0.75rem;flex-wrap:wrap;align-items:center;">
+            <button class="button primary">Salvar configurações Telegram</button>
+        </footer>
+    </form>
+
+    <div style="display:flex;gap:0.6rem;flex-wrap:wrap;margin-top:0.75rem;">
+        <form method="post" style="margin:0;"><?= csrf_field() ?><input type="hidden" name="action" value="test_telegram_bot"><input type="hidden" name="_return" value="?page=settings#telegram"><button class="button secondary">🔌 Testar Bot</button></form>
+        <form method="post" style="margin:0;"><?= csrf_field() ?><input type="hidden" name="action" value="detect_telegram_chat"><input type="hidden" name="_return" value="?page=settings#telegram"><button class="button secondary">🔎 Detectar Chat ID</button></form>
+        <form method="post" style="margin:0;"><?= csrf_field() ?><input type="hidden" name="action" value="send_telegram_test"><input type="hidden" name="_return" value="?page=settings#telegram"><button class="button secondary">📨 Enviar mensagem de teste</button></form>
+    </div>
+<?php /* fim card telegram */ ?>
+</section>
 <?php endif; ?>
 <section class="card settings-card" id="profile"><div class="settings-heading"><span class="settings-icon">♙</span><div><p class="eyebrow">CONTA</p><h2>Meu perfil</h2><p>Atualize seus dados de acesso.</p></div></div><form method="post" class="form-grid"><?= csrf_field() ?><input type="hidden" name="action" value="save_profile"><label>Nome<input name="name" required value="<?= h($user['name']) ?>"></label><label>E-mail<input name="email" type="email" required value="<?= h($user['email']) ?>"></label><label class="span-2">Nova senha<input name="password" type="password" minlength="8" placeholder="Deixe em branco para não alterar"></label><footer class="span-2"><button class="button primary">Atualizar perfil</button></footer></form></section>
 <?php if($auth->isAdmin()): ?><section class="card settings-card" id="users"><div class="settings-heading"><span class="settings-icon">♙</span><div><p class="eyebrow">EQUIPE</p><h2>Usuários e permissões</h2><p>Admin configura tudo; gestor lança dados; visualizador apenas consulta.</p></div></div><div class="user-list"><?php foreach($users as $item): ?><div><span class="avatar-sm"><?= h(mb_strtoupper(mb_substr($item['name'],0,1))) ?></span><span><b><?= h($item['name']) ?></b><small><?= h($item['email']) ?> · Último acesso <?= datetime_br($item['last_login_at']) ?></small></span><span class="badge <?= $item['active']?'success':'muted' ?>"><?= h(['admin'=>'Administrador','manager'=>'Gestor','viewer'=>'Visualizador'][$item['role']]) ?></span><?php if((int)$item['id']!==(int)$user['id']): ?><form method="post"><?= csrf_field() ?><input type="hidden" name="action" value="toggle_user"><input type="hidden" name="id" value="<?= (int)$item['id'] ?>"><button class="text-button"><?= $item['active']?'Desativar':'Ativar' ?></button></form><?php endif; ?></div><?php endforeach; ?></div><details class="add-user"><summary class="button secondary">＋ Adicionar usuário</summary><form method="post" class="form-grid"><?= csrf_field() ?><input type="hidden" name="action" value="save_user"><label>Nome<input name="name" required></label><label>E-mail<input name="email" type="email" required></label><label>Senha inicial<input name="password" type="password" minlength="8" required></label><label>Perfil<select name="role"><option value="manager">Gestor</option><option value="viewer">Visualizador</option><option value="admin">Administrador</option></select></label><footer class="span-2"><button class="button primary">Criar acesso</button></footer></form></details></section>

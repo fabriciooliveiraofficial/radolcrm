@@ -5,6 +5,7 @@ declare(strict_types=1);
 use App\Core\Database;
 use App\Services\ExchangeRateService;
 use App\Services\StripeService;
+use App\Services\TelegramService;
 
 require __DIR__ . '/app/bootstrap.php';
 
@@ -74,6 +75,9 @@ if (!$existing) {
 try {
     $handled = handleStripeWebhookEvent($db, $stripe, $event);
 
+    // Notificações Telegram (nunca lançam exceção; falha aqui não afeta o webhook).
+    (new TelegramService($db))->notifyStripeEvent($event, $stripe);
+
     if (!$handled) {
         $db->query(
             "UPDATE stripe_webhook_events SET status = 'ignored' WHERE event_id = ?",
@@ -111,6 +115,10 @@ function handleStripeWebhookEvent(Database $db, StripeService $stripe, array $ev
         'invoice.paid' => handleInvoicePaid($db, $stripe, $object),
         'invoice.payment_failed' => handleInvoicePaymentFailed($db, $object),
         'charge.refunded' => handleChargeRefunded($db, $object),
+        'payment_intent.payment_failed',
+        'invoice.payment_action_required',
+        'checkout.session.expired',
+        'charge.dispute.created' => true, // tratados apenas como notificação Telegram
         'customer.subscription.updated', 'customer.subscription.deleted' => handleSubscriptionSyncEvent($db, $eventType, $object),
         default => false,
     };

@@ -10,6 +10,7 @@ use App\Core\Database;
 use App\Core\Flash;
 use App\Services\ExchangeRateService;
 use App\Services\StripeService;
+use App\Services\TelegramService;
 use App\Services\WhatsAppReminderService;
 use RuntimeException;
 
@@ -81,6 +82,10 @@ final class ActionHandler
                 'sync_stripe_subscription' => $this->syncStripeSubscription(),
                 'regenerate_portal_token' => $this->regeneratePortalToken(),
                 'refund_stripe_payment' => $this->refundStripePayment(),
+                'save_telegram_settings' => $this->saveTelegramSettings(),
+                'test_telegram_bot' => $this->testTelegramBot(),
+                'detect_telegram_chat' => $this->detectTelegramChat(),
+                'send_telegram_test' => $this->sendTelegramTest(),
                 'save_whatsapp_reminders' => $this->saveWhatsAppReminders(),
                 'test_whatsapp_connection' => $this->testWhatsAppConnection(),
                 'send_whatsapp_test' => $this->sendWhatsAppTest(),
@@ -1250,6 +1255,7 @@ final class ActionHandler
                 if ($eventType === 'plan_change') {
                     $planChanges++;
                 }
+                $this->telegramPaymentIds[] = (int) $paymentId;
                 audit($db, 'receive', 'payment', $paymentId, [
                     'subscription_id' => $row['subscription_id'],
                     'due_date' => $row['due_date'],
@@ -1286,6 +1292,8 @@ final class ActionHandler
                 $processed++;
             }
         });
+
+        $this->flushTelegramNotifications('Renovação manual');
 
         if (!empty($receipts)) {
             $_SESSION['_renewal_receipts'] = $receipts;
@@ -1344,6 +1352,8 @@ final class ActionHandler
             $status, $this->nullable('due_date'), $paymentDate, $settlementDate,
             $this->nullable('payment_method'), $this->nullable('external_reference'), $this->nullable('notes'),
         ];
+        $paymentUpdateId = $id;
+        $statusBeforeSave = $paymentUpdateId ? (string) $this->db->value('SELECT status FROM payments WHERE id=?', [$paymentUpdateId]) : '';
         $this->db->transaction(function (Database $db) use (&$id, $params, $amountBrl, $status, $subscriptionId, $paymentDate): void {
             $previousStatus = null;
             if ($id) {
@@ -1371,6 +1381,9 @@ final class ActionHandler
                 }
             }
         });
+        if ($id && $status !== $statusBeforeSave && in_array($status, ['paid', 'failed', 'refunded'], true)) {
+            (new TelegramService($this->db))->notifyCrmPayment((int) $id, 'Pagamentos');
+        }
         Flash::add('success', 'Pagamento salvo. Conversão registrada em ' . money($amountBrl) . '.');
         return $this->returnUrl('?page=payments');
     }
@@ -1425,12 +1438,15 @@ final class ActionHandler
                     throw new RuntimeException('Um pagamento selecionado já foi processado. Atualize a página.');
                 }
                 audit($db, 'receive', 'payment', (int) $payment['id'], ['settlement_date'=>$settlementDate,'amount_brl'=>$amountBrl]);
+                $this->telegramPaymentIds[] = (int) $payment['id'];
                 if ($this->renewSubscriptionFromPayment($db, $payment, $settlementDate)) {
                     $renewed++;
                 }
                 $updated++;
             }
         });
+
+        $this->flushTelegramNotifications('Confirmação em lote');
 
         Flash::add('success', $updated . ' pagamento(s) confirmado(s) e ' . $renewed . ' assinatura(s) renovada(s). O dashboard financeiro foi atualizado.');
         return $this->returnUrl('?page=payments&status=paid');
@@ -1753,6 +1769,67 @@ final class ActionHandler
 
         Flash::add('success', 'Link do Portal do Cliente regenerado com sucesso. O link anterior foi revogado.');
         return $this->returnUrl('?page=subscriptions');
+    }
+
+    /** @var int[] pagamentos manuais aguardando notificação Telegram (enviada após o commit) */
+    private array $telegramPaymentIds = [];
+
+    private function flushTelegramNotifications(string $origin): void
+    {
+        $ids = array_values(array_unique($this->telegramPaymentIds));
+        $this->telegramPaymentIds = [];
+        if (!$ids) {
+            return;
+        }
+        $telegram = new TelegramService($this->db);
+        foreach (array_slice($ids, 0, 20) as $paymentId) {
+            $telegram->notifyCrmPayment($paymentId, $origin);
+        }
+    }
+
+    private function saveTelegramSettings(): string
+    {
+        if (!$this->auth->isAdmin()) {
+            throw new RuntimeException('Somente administradores podem configurar o Telegram.');
+        }
+        (new TelegramService($this->db))->saveSettings($_POST);
+        audit($this->db, 'update', 'telegram_settings', null, [
+            'telegram_enabled' => isset($_POST['telegram_enabled']) && (string) $_POST['telegram_enabled'] === '1',
+        ]);
+        Flash::add('success', 'Configurações do Telegram salvas com sucesso.');
+        return $this->returnUrl('?page=settings#telegram');
+    }
+
+    private function testTelegramBot(): string
+    {
+        if (!$this->auth->isAdmin()) {
+            throw new RuntimeException('Somente administradores podem testar o Telegram.');
+        }
+        $bot = (new TelegramService($this->db))->testBot();
+        Flash::add('success', 'Bot conectado! @' . ($bot['username'] ?: '—') . ' (' . ($bot['name'] ?: 'sem nome') . ').');
+        return $this->returnUrl('?page=settings#telegram');
+    }
+
+    private function detectTelegramChat(): string
+    {
+        if (!$this->auth->isAdmin()) {
+            throw new RuntimeException('Somente administradores podem configurar o Telegram.');
+        }
+        $telegram = new TelegramService($this->db);
+        $chat = $telegram->detectChatId();
+        $telegram->setChatId($chat['id']);
+        Flash::add('success', 'Chat detectado e salvo: ' . $chat['title'] . ' (' . $chat['type'] . ', ID ' . $chat['id'] . '). Ative as notificações e envie um teste.');
+        return $this->returnUrl('?page=settings#telegram');
+    }
+
+    private function sendTelegramTest(): string
+    {
+        if (!$this->auth->isAdmin()) {
+            throw new RuntimeException('Somente administradores podem testar o Telegram.');
+        }
+        (new TelegramService($this->db))->sendTest();
+        Flash::add('success', 'Mensagem de teste enviada ao Telegram! Confira o chat configurado.');
+        return $this->returnUrl('?page=settings#telegram');
     }
 
     private function refundStripePayment(): string

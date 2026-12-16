@@ -487,6 +487,29 @@ final class StripeService
         ];
     }
 
+    /** Motivo detalhado da última falha de um PaymentIntent (recusa do cartão, 3DS etc.). */
+    public function fetchPaymentFailureDetails(string $paymentIntentId): ?array
+    {
+        $paymentIntentId = trim($paymentIntentId);
+        if ($paymentIntentId === '') {
+            return null;
+        }
+
+        $pi = $this->request('GET', '/payment_intents/' . rawurlencode($paymentIntentId));
+        $err = $pi['last_payment_error'] ?? null;
+        if (!is_array($err)) {
+            return null;
+        }
+
+        return [
+            'message' => (string) ($err['message'] ?? ''),
+            'code' => (string) ($err['code'] ?? ''),
+            'decline_code' => (string) ($err['decline_code'] ?? ''),
+            'brand' => (string) ($err['payment_method']['card']['brand'] ?? ''),
+            'last4' => (string) ($err['payment_method']['card']['last4'] ?? ''),
+        ];
+    }
+
     public function fetchChargeFee(string $chargeId): ?array
     {
         $chargeId = trim($chargeId);
