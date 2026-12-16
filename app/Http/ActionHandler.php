@@ -78,6 +78,7 @@ final class ActionHandler
                 'create_stripe_portal' => $this->createStripePortal(),
                 'sync_stripe_subscription' => $this->syncStripeSubscription(),
                 'regenerate_portal_token' => $this->regeneratePortalToken(),
+                'refund_stripe_payment' => $this->refundStripePayment(),
                 'save_whatsapp_reminders' => $this->saveWhatsAppReminders(),
                 'test_whatsapp_connection' => $this->testWhatsAppConnection(),
                 'send_whatsapp_test' => $this->sendWhatsAppTest(),
@@ -1649,6 +1650,21 @@ final class ActionHandler
 
         Flash::add('success', 'Link do Portal do Cliente regenerado com sucesso. O link anterior foi revogado.');
         return $this->returnUrl('?page=subscriptions');
+    }
+
+    private function refundStripePayment(): string
+    {
+        $id = $this->id(true);
+        $reason = $this->nullable('reason');
+        $result = (new StripeService($this->db))->refundPayment($id, $reason);
+
+        audit($this->db, 'refund', 'payment', $id, [
+            'stripe_refund_id' => $result['refund_id'],
+            'status' => $result['status'],
+            'amount' => $result['amount'],
+        ]);
+        Flash::add('success', 'Estorno realizado na Stripe com sucesso! ID: ' . $result['refund_id']);
+        return $this->returnUrl('?page=payments');
     }
 
     private function createStripePortal(): string

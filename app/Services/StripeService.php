@@ -553,6 +553,76 @@ final class StripeService
         return $decoded;
     }
 
+    public function refundPayment(int $paymentId, ?string $reason = null): array
+    {
+        $payment = $this->db->fetch(
+            'SELECT id, subscription_id, status, amount, currency, stripe_payment_intent_id, stripe_charge_id, notes
+             FROM payments
+             WHERE id = ?',
+            [$paymentId]
+        );
+        if (!$payment) {
+            throw new RuntimeException('Pagamento não encontrado.');
+        }
+        if ((string) ($payment['status'] ?? '') !== 'paid') {
+            throw new RuntimeException('Apenas pagamentos com status Pago podem ser estornados.');
+        }
+
+        $paymentIntentId = trim((string) ($payment['stripe_payment_intent_id'] ?? ''));
+        $chargeId = trim((string) ($payment['stripe_charge_id'] ?? ''));
+        if ($paymentIntentId === '' && $chargeId === '') {
+            throw new RuntimeException('Este pagamento não possui identificador da Stripe para estorno.');
+        }
+
+        $payload = [];
+        if ($paymentIntentId !== '') {
+            $payload['payment_intent'] = $paymentIntentId;
+        } else {
+            $payload['charge'] = $chargeId;
+        }
+        if ($reason !== null && in_array($reason, ['duplicate', 'fraudulent', 'requested_by_customer'], true)) {
+            $payload['reason'] = $reason;
+        }
+
+        $refund = $this->request('POST', '/refunds', $payload);
+        $refundId = trim((string) ($refund['id'] ?? ''));
+        if ($refundId === '') {
+            throw new RuntimeException('A Stripe não retornou o identificador do estorno.');
+        }
+
+        $noteLine = '[Estorno Stripe: ' . $refundId . ' em ' . date('d/m/Y H:i') . ']';
+        $existingNotes = trim((string) ($payment['notes'] ?? ''));
+        $updatedNotes = $existingNotes !== '' ? ($existingNotes . "\n" . $noteLine) : $noteLine;
+
+        $this->db->transaction(static function (Database $db) use ($paymentId, $payment, $refundId, $updatedNotes): void {
+            $db->query(
+                "UPDATE payments SET status = 'refunded', notes = ? WHERE id = ?",
+                [$updatedNotes, $paymentId]
+            );
+
+            $subId = (int) ($payment['subscription_id'] ?? 0);
+            if ($subId > 0) {
+                $db->insert(
+                    'INSERT INTO subscription_events (subscription_id, payment_id, user_id, event_type, event_date, summary, details) VALUES (?, ?, NULL, ?, ?, ?, ?)',
+                    [
+                        $subId,
+                        $paymentId,
+                        'refund',
+                        date('Y-m-d'),
+                        'Estorno processado via Stripe (' . $refundId . ')',
+                        json_encode(['stripe_refund_id' => $refundId, 'amount' => (float) $payment['amount'], 'currency' => (string) $payment['currency']], JSON_UNESCAPED_UNICODE),
+                    ]
+                );
+            }
+        });
+
+        return [
+            'refund_id' => $refundId,
+            'status' => (string) ($refund['status'] ?? ''),
+            'amount' => round(((int) ($refund['amount'] ?? 0)) / 100, 2),
+        ];
+    }
+
     private function mapBillingCycle(string $cycle): array
     {
         return match ($cycle) {

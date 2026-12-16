@@ -110,6 +110,7 @@ function handleStripeWebhookEvent(Database $db, StripeService $stripe, array $ev
         'checkout.session.completed' => handleCheckoutSessionCompleted($db, $object),
         'invoice.paid' => handleInvoicePaid($db, $stripe, $object),
         'invoice.payment_failed' => handleInvoicePaymentFailed($db, $object),
+        'charge.refunded' => handleChargeRefunded($db, $object),
         'customer.subscription.updated', 'customer.subscription.deleted' => handleSubscriptionSyncEvent($db, $eventType, $object),
         default => false,
     };
@@ -398,6 +399,54 @@ function handleInvoicePaymentFailed(Database $db, array $invoice): bool
                 ], JSON_UNESCAPED_UNICODE),
             ]
         );
+    });
+
+    return true;
+}
+
+function handleChargeRefunded(Database $db, array $charge): bool
+{
+    $chargeId = trim((string) ($charge['id'] ?? ''));
+    $paymentIntentId = trim((string) ($charge['payment_intent'] ?? ''));
+    if ($chargeId === '' && $paymentIntentId === '') {
+        return false;
+    }
+
+    $payment = $db->fetch(
+        'SELECT id, subscription_id, status, amount, currency, notes
+         FROM payments
+         WHERE (stripe_charge_id = ? AND ? <> \'\')
+            OR (stripe_payment_intent_id = ? AND ? <> \'\')
+         LIMIT 1',
+        [$chargeId, $chargeId, $paymentIntentId, $paymentIntentId]
+    );
+    if (!$payment || (string) ($payment['status'] ?? '') === 'refunded') {
+        return true;
+    }
+
+    $noteLine = '[Estorno confirmado via webhook Stripe em ' . date('d/m/Y H:i') . ']';
+    $existingNotes = trim((string) ($payment['notes'] ?? ''));
+    $updatedNotes = $existingNotes !== '' ? ($existingNotes . "\n" . $noteLine) : $noteLine;
+
+    $db->transaction(static function (Database $db) use ($payment, $updatedNotes, $chargeId): void {
+        $db->query(
+            "UPDATE payments SET status = 'refunded', notes = ? WHERE id = ?",
+            [$updatedNotes, (int) $payment['id']]
+        );
+        $subId = (int) ($payment['subscription_id'] ?? 0);
+        if ($subId > 0) {
+            $db->insert(
+                'INSERT INTO subscription_events (subscription_id, payment_id, user_id, event_type, event_date, summary, details) VALUES (?, ?, NULL, ?, ?, ?, ?)',
+                [
+                    $subId,
+                    (int) $payment['id'],
+                    'refund',
+                    date('Y-m-d'),
+                    'Estorno confirmado via webhook Stripe',
+                    json_encode(['stripe_charge_id' => $chargeId, 'amount' => (float) $payment['amount'], 'currency' => (string) $payment['currency']], JSON_UNESCAPED_UNICODE),
+                ]
+            );
+        }
     });
 
     return true;
