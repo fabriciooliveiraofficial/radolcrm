@@ -556,7 +556,7 @@ final class StripeService
     public function refundPayment(int $paymentId, ?string $reason = null): array
     {
         $payment = $this->db->fetch(
-            'SELECT id, subscription_id, status, amount, currency, stripe_payment_intent_id, stripe_charge_id, notes
+            'SELECT id, subscription_id, status, amount, currency, stripe_invoice_id, stripe_payment_intent_id, stripe_charge_id, notes
              FROM payments
              WHERE id = ?',
             [$paymentId]
@@ -570,6 +570,32 @@ final class StripeService
 
         $paymentIntentId = trim((string) ($payment['stripe_payment_intent_id'] ?? ''));
         $chargeId = trim((string) ($payment['stripe_charge_id'] ?? ''));
+        $invoiceId = trim((string) ($payment['stripe_invoice_id'] ?? ''));
+
+        if ($paymentIntentId === '' && $chargeId === '' && $invoiceId !== '') {
+            $invoice = $this->request('GET', '/invoices/' . rawurlencode($invoiceId));
+            $paymentIntentId = trim((string) ($invoice['payment_intent'] ?? ''));
+            $chargeId = trim((string) ($invoice['charge'] ?? ''));
+            if ($paymentIntentId === '' && $chargeId === '') {
+                $invPayments = $this->request('GET', '/invoice_payments', ['invoice' => $invoiceId, 'limit' => 5]);
+                foreach ((array) ($invPayments['data'] ?? []) as $ip) {
+                    $pi = trim((string) ($ip['payment']['payment_intent'] ?? ''));
+                    $ch = trim((string) ($ip['payment']['charge'] ?? ''));
+                    if ($pi !== '' || $ch !== '') {
+                        $paymentIntentId = $pi;
+                        $chargeId = $ch;
+                        break;
+                    }
+                }
+            }
+            if ($paymentIntentId !== '' || $chargeId !== '') {
+                $this->db->query(
+                    'UPDATE payments SET stripe_payment_intent_id = COALESCE(NULLIF(?, \'\'), stripe_payment_intent_id), stripe_charge_id = COALESCE(NULLIF(?, \'\'), stripe_charge_id) WHERE id = ?',
+                    [$paymentIntentId, $chargeId, $paymentId]
+                );
+            }
+        }
+
         if ($paymentIntentId === '' && $chargeId === '') {
             throw new RuntimeException('Este pagamento não possui identificador da Stripe para estorno.');
         }
