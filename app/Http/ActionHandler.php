@@ -77,6 +77,7 @@ final class ActionHandler
                 'create_stripe_checkout' => $this->createStripeCheckout(),
                 'create_stripe_portal' => $this->createStripePortal(),
                 'sync_stripe_subscription' => $this->syncStripeSubscription(),
+                'regenerate_portal_token' => $this->regeneratePortalToken(),
                 'save_whatsapp_reminders' => $this->saveWhatsAppReminders(),
                 'test_whatsapp_connection' => $this->testWhatsAppConnection(),
                 'send_whatsapp_test' => $this->sendWhatsAppTest(),
@@ -960,13 +961,17 @@ final class ActionHandler
             $this->nullable('payment_method'), $paymentLink, $this->nullable('notes'),
         ];
         if ($id) {
-            $params[] = $id;
             $this->db->transaction(function (Database $db) use ($id, $params, $badgeIds): void {
                 $previous = $db->fetch('SELECT s.*,p.name product FROM subscriptions s JOIN products p ON p.id=s.product_id WHERE s.id=? FOR UPDATE', [$id]);
                 if (!$previous) {
                     throw new RuntimeException('A assinatura não existe mais. Atualize a página.');
                 }
-                $db->query('UPDATE subscriptions SET client_id=?, product_id=?, quantity=?, currency=?, unit_price=?, discount=?, stripe_fee_passthrough=?, stripe_fee_amount=?, stripe_gross_amount=?, status=?, start_date=?, next_billing_date=?, canceled_at=?, payment_method=?, payment_link=?, notes=? WHERE id=?', $params);
+                $portalToken = trim((string) ($previous['portal_token'] ?? ''));
+                if ($portalToken === '') {
+                    $portalToken = bin2hex(random_bytes(32));
+                }
+                $updateParams = [...$params, $portalToken, $id];
+                $db->query('UPDATE subscriptions SET client_id=?, product_id=?, quantity=?, currency=?, unit_price=?, discount=?, stripe_fee_passthrough=?, stripe_fee_amount=?, stripe_gross_amount=?, status=?, start_date=?, next_billing_date=?, canceled_at=?, payment_method=?, payment_link=?, notes=?, portal_token=? WHERE id=?', $updateParams);
                 $this->syncSubscriptionBadges($db, $id, $badgeIds);
                 $current = $db->fetch('SELECT s.*,p.name product FROM subscriptions s JOIN products p ON p.id=s.product_id WHERE s.id=?', [$id]);
                 $eventType = (int) $previous['product_id'] !== (int) $current['product_id'] ? 'plan_change' : 'subscription_update';
@@ -981,8 +986,10 @@ final class ActionHandler
                 audit($db, $eventType, 'subscription', $id, $details);
             });
         } else {
-            $this->db->transaction(function (Database $db) use (&$id, $params, $badgeIds): void {
-                $id = $db->insert('INSERT INTO subscriptions (client_id, product_id, quantity, currency, unit_price, discount, stripe_fee_passthrough, stripe_fee_amount, stripe_gross_amount, status, start_date, next_billing_date, canceled_at, payment_method, payment_link, notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', $params);
+            $portalToken = bin2hex(random_bytes(32));
+            $insertParams = [...$params, $portalToken];
+            $this->db->transaction(function (Database $db) use (&$id, $insertParams, $badgeIds): void {
+                $id = $db->insert('INSERT INTO subscriptions (client_id, product_id, quantity, currency, unit_price, discount, stripe_fee_passthrough, stripe_fee_amount, stripe_gross_amount, status, start_date, next_billing_date, canceled_at, payment_method, payment_link, notes, portal_token) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', $insertParams);
                 $this->syncSubscriptionBadges($db, $id, $badgeIds);
                 $current = $db->fetch('SELECT s.*,p.name product FROM subscriptions s JOIN products p ON p.id=s.product_id WHERE s.id=?', [$id]);
                 $details = ['current' => $current];
@@ -1608,14 +1615,39 @@ final class ActionHandler
     private function createStripeCheckout(): string
     {
         $id = $this->id(true);
-        $result = (new StripeService($this->db))->createSubscriptionCheckout($id, $this->resolveAppUrl());
+        $appUrl = $this->resolveAppUrl();
+        $stripeService = new StripeService($this->db);
+        $portalToken = $stripeService->ensurePortalToken($id);
+        $portalUrl = $appUrl . '/portal.php?token=' . urlencode($portalToken);
+        $result = $stripeService->createSubscriptionCheckout($id, $appUrl, $portalUrl);
         audit($this->db, 'stripe_checkout', 'subscription', $id, [
             'session_id' => $result['session_id'],
             'customer_id' => $result['customer_id'],
             'fee_amount' => $result['fee']['fee_amount'] ?? 0,
             'gross_amount' => $result['fee']['gross_amount'] ?? 0,
+            'portal_url' => $portalUrl,
         ]);
-        Flash::add('success', 'Checkout Stripe gerado e salvo como link de pagamento da assinatura.');
+        Flash::add('success', 'Checkout Stripe gerado e salvo. Portal do Cliente: ' . $portalUrl);
+        return $this->returnUrl('?page=subscriptions');
+    }
+
+    private function regeneratePortalToken(): string
+    {
+        $id = $this->id(true);
+        $sub = $this->db->fetch('SELECT id, portal_token FROM subscriptions WHERE id = ?', [$id]);
+        if (!$sub) {
+            throw new RuntimeException('Assinatura não encontrada.');
+        }
+
+        $newToken = bin2hex(random_bytes(32));
+        $this->db->query('UPDATE subscriptions SET portal_token = ? WHERE id = ?', [$newToken, $id]);
+
+        audit($this->db, 'regenerate_portal_token', 'subscription', $id, [
+            'previous_token_prefix' => !empty($sub['portal_token']) ? substr((string) $sub['portal_token'], 0, 8) : null,
+            'new_token_prefix' => substr($newToken, 0, 8),
+        ]);
+
+        Flash::add('success', 'Link do Portal do Cliente regenerado com sucesso. O link anterior foi revogado.');
         return $this->returnUrl('?page=subscriptions');
     }
 

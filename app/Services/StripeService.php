@@ -201,7 +201,31 @@ final class StripeService
         return $customerId;
     }
 
-    public function createSubscriptionCheckout(int $subscriptionId, string $appUrl): array
+    public function ensurePortalToken(int $subscriptionId): string
+    {
+        $sub = $this->db->fetch(
+            'SELECT id, portal_token FROM subscriptions WHERE id = ?',
+            [$subscriptionId]
+        );
+        if (!$sub) {
+            throw new RuntimeException('Assinatura não encontrada.');
+        }
+
+        $token = trim((string) ($sub['portal_token'] ?? ''));
+        if ($token !== '') {
+            return $token;
+        }
+
+        $token = bin2hex(random_bytes(32));
+        $this->db->query(
+            'UPDATE subscriptions SET portal_token = ? WHERE id = ?',
+            [$token, $subscriptionId]
+        );
+
+        return $token;
+    }
+
+    public function createSubscriptionCheckout(int $subscriptionId, string $appUrl, ?string $returnBaseUrl = null): array
     {
         $sub = $this->db->fetch(
             'SELECT s.*, p.name AS product_name, p.billing_cycle
@@ -234,6 +258,16 @@ final class StripeService
 
         $recurring = $this->mapBillingCycle((string) ($sub['billing_cycle'] ?? 'monthly'));
         $baseUrl = rtrim($appUrl, '/');
+        $cleanReturnBase = $returnBaseUrl !== null ? trim($returnBaseUrl) : '';
+        if ($cleanReturnBase !== '') {
+            $sep = str_contains($cleanReturnBase, '?') ? '&' : '?';
+            $successUrl = $cleanReturnBase . $sep . 'stripe=success&session_id={CHECKOUT_SESSION_ID}';
+            $cancelUrl = $cleanReturnBase . $sep . 'stripe=cancel';
+        } else {
+            $successUrl = $baseUrl . '/index.php?page=subscriptions&stripe=success&session_id={CHECKOUT_SESSION_ID}';
+            $cancelUrl = $baseUrl . '/index.php?page=subscriptions&stripe=cancel&sub_id=' . $subscriptionId;
+        }
+
         $productLabel = (string) ($sub['product_name'] ?? 'Assinatura');
         if ($quantity > 1) {
             $productLabel .= ' (x' . $quantity . ')';
@@ -244,8 +278,8 @@ final class StripeService
             'customer' => $customerId,
             'payment_method_types[0]' => 'card',
             'client_reference_id' => (string) $subscriptionId,
-            'success_url' => $baseUrl . '/index.php?page=subscriptions&stripe=success&session_id={CHECKOUT_SESSION_ID}',
-            'cancel_url' => $baseUrl . '/index.php?page=subscriptions&stripe=cancel&sub_id=' . $subscriptionId,
+            'success_url' => $successUrl,
+            'cancel_url' => $cancelUrl,
             'line_items[0][quantity]' => 1,
             'line_items[0][price_data][currency]' => strtolower((string) $sub['currency']),
             'line_items[0][price_data][unit_amount]' => $feeCalc['gross_cents'],

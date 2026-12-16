@@ -414,6 +414,9 @@ if ($historyId > 0) {
     $itemServiceBadges = $serviceBadgesBySubscription[(int) $item['id']] ?? [];
     $stripeSubId = trim((string) ($item['stripe_subscription_id'] ?? ''));
     $stripeSessionId = trim((string) ($item['stripe_checkout_session_id'] ?? ''));
+    $portalToken = trim((string) ($item['portal_token'] ?? ''));
+    $portalUrl = $portalToken !== '' ? app_url('portal.php?token=' . urlencode($portalToken)) : '';
+    $paymentLink = trim((string) ($item['payment_link'] ?? ''));
     $itemPassthroughRaw = $item['stripe_fee_passthrough'] ?? null;
     $itemPassthroughActive = $itemPassthroughRaw === null ? $stripeFeeGlobalEnabled : ((int) $itemPassthroughRaw === 1);
     $itemNet = max(0.0, (float) $item['recurring_value']);
@@ -469,6 +472,13 @@ if ($historyId > 0) {
     <td>
         <div class="row-actions">
             <a href="?page=subscriptions&history=<?= (int) $item['id'] ?>" title="Histórico">Histórico</a>
+            <?php if ($portalUrl !== ''): ?>
+                <a href="<?= h($portalUrl) ?>" target="_blank" rel="noopener noreferrer" title="Abrir Portal de Pagamento do Cliente">🔗 Portão</a>
+                <button type="button" class="text-button" data-copy-portal-url="<?= h($portalUrl) ?>" title="Copiar link do portal do cliente">📋 Copiar Portão</button>
+            <?php endif; ?>
+            <?php if ($paymentLink !== ''): ?>
+                <a href="<?= h($paymentLink) ?>" target="_blank" rel="noopener noreferrer" title="Abrir link de checkout/pagamento">Abrir Checkout</a>
+            <?php endif; ?>
             <?php if ($auth->canWrite()): ?>
                 <a class="row-badge-action" href="?page=subscriptions&badges=<?= (int) $item['id'] ?>" title="Vincular badges"><?= service_badge_icon('sparkles') ?><span>Badges</span></a>
                 <form method="post" style="display:inline;margin:0;">
@@ -734,6 +744,33 @@ if ($historyId > 0) {
             <label>Data de cancelamento<input name="canceled_at" type="date" value="<?= h($edit['canceled_at'] ?? '') ?>"></label>
             <label class="span-2">Forma de pagamento<input name="payment_method" value="<?= h($edit['payment_method'] ?? '') ?>" placeholder="Cartão, PIX, Stripe, boleto…"></label>
             <label class="span-2">Link de pagamento da assinatura<input name="payment_link" type="url" maxlength="1000" value="<?= h($edit['payment_link'] ?? '') ?>" placeholder="https://pagamento.exemplo.com/cliente"><small>Opcional. Este link individual tem prioridade sobre o link padrão configurado na etapa do WhatsApp.</small></label>
+            <?php if ($edit): ?>
+                <?php
+                $editPortalToken = trim((string) ($edit['portal_token'] ?? ''));
+                $editPortalUrl = $editPortalToken !== '' ? app_url('portal.php?token=' . urlencode($editPortalToken)) : '';
+                ?>
+                <div class="span-2" style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.09); border-radius: 8px; padding: 0.75rem 1rem;">
+                    <span style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.45rem;">Link do Portão do Cliente</span>
+                    <?php if ($editPortalUrl !== ''): ?>
+                        <div style="display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
+                            <input id="edit-portal-url" type="text" readonly value="<?= h($editPortalUrl) ?>" onclick="this.select()" style="flex: 1 1 260px; min-width: 0;">
+                            <button type="button" class="button ghost" data-copy-target="#edit-portal-url" title="Copiar link do portal">📋 Copiar</button>
+                            <a class="button ghost" href="<?= h($editPortalUrl) ?>" target="_blank" rel="noopener noreferrer" title="Abrir portal do cliente em nova aba">🔗 Abrir</a>
+                            <?php if ($auth->canWrite()): ?>
+                                <button type="submit" form="regenerate-portal-token-form" class="button ghost" title="Revogar o token atual e gerar um novo link">↻ Regenerar token</button>
+                            <?php endif; ?>
+                        </div>
+                    <?php else: ?>
+                        <div style="display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; justify-content: space-between;">
+                            <small class="muted">Nenhum token de portal gerado ainda para esta assinatura.</small>
+                            <?php if ($auth->canWrite()): ?>
+                                <button type="submit" form="regenerate-portal-token-form" class="button ghost">Gerar token do portal</button>
+                            <?php endif; ?>
+                        </div>
+                    <?php endif; ?>
+                    <small class="muted" style="display: block; margin-top: 0.4rem;">Link público exclusivo desta assinatura para o cliente pagar ou gerenciar cobranças no Stripe sem login no CRM.</small>
+                </div>
+            <?php endif; ?>
             <div class="subscription-badge-field span-2">
                 <div><span>Badges de serviços</span><a href="?page=service-badges<?= $buFilter ? '&bu=' . (int)$buFilter : '' ?>">Gerenciar biblioteca →</a></div>
                 <?php if (!$assignableServiceBadges): ?>
@@ -753,6 +790,12 @@ if ($historyId > 0) {
             <footer class="span-2"><a class="button ghost" href="?page=subscriptions<?= $buFilter ? '&bu=' . (int)$buFilter : '' ?>">Cancelar</a><button class="button primary">Salvar assinatura</button></footer>
         </form>
         <?php if ($edit && $auth->canWrite()): ?>
+            <form id="regenerate-portal-token-form" method="post" data-confirm="Gerar um novo token para o portal? O link anterior deixará de funcionar imediatamente." style="display:none;">
+                <?= csrf_field() ?>
+                <input type="hidden" name="action" value="regenerate_portal_token">
+                <input type="hidden" name="id" value="<?= (int) $edit['id'] ?>">
+                <input type="hidden" name="_return" value="<?= h($_SERVER['REQUEST_URI']) ?>">
+            </form>
             <form method="post" class="danger-zone" data-confirm="Excluir esta assinatura?"><?= csrf_field() ?><input type="hidden" name="action" value="delete_subscription"><input type="hidden" name="id" value="<?= (int) $edit['id'] ?>"><button>Excluir assinatura</button></form>
         <?php endif; ?>
         <script>
@@ -810,3 +853,46 @@ if ($historyId > 0) {
     </section>
 </div>
 <?php endif; ?>
+<script>
+(() => {
+    const copyText = async (text) => {
+        if (navigator.clipboard && window.isSecureContext) {
+            try {
+                await navigator.clipboard.writeText(text);
+                return true;
+            } catch (_) {}
+        }
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (_) {}
+        document.body.removeChild(ta);
+        return ok;
+    };
+
+    document.addEventListener('click', async (event) => {
+        const btn = event.target.closest('[data-copy-portal-url], [data-copy-target]');
+        if (!btn) return;
+        let url = btn.getAttribute('data-copy-portal-url') || '';
+        const targetSelector = btn.getAttribute('data-copy-target');
+        if (!url && targetSelector) {
+            const input = document.querySelector(targetSelector);
+            url = input ? input.value : '';
+        }
+        if (!url) return;
+        const ok = await copyText(url);
+        const prev = btn.dataset.originalLabel || btn.textContent;
+        if (!btn.dataset.originalLabel) btn.dataset.originalLabel = prev;
+        btn.textContent = ok ? '✓ Copiado!' : 'Erro ao copiar';
+        clearTimeout(btn._copyTimer);
+        btn._copyTimer = setTimeout(() => {
+            btn.textContent = btn.dataset.originalLabel;
+        }, 2000);
+    });
+})();
+</script>

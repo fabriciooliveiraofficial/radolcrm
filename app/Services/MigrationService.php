@@ -8,7 +8,7 @@ use App\Core\Database;
 
 final class MigrationService
 {
-    private const VERSION = 22;
+    private const VERSION = 23;
 
     public function __construct(private readonly Database $db)
     {
@@ -1348,6 +1348,19 @@ final class MigrationService
                 );
             }
         }
+
+        if ($version < 23) {
+            if (!$this->columnExists('subscriptions', 'portal_token')) {
+                $this->optionalDdl("ALTER TABLE subscriptions ADD COLUMN portal_token VARCHAR(64) NULL AFTER stripe_checkout_session_id");
+            }
+            if (!$this->indexExists('subscriptions', 'uq_subscriptions_portal_token')) {
+                $this->optionalDdl("ALTER TABLE subscriptions ADD UNIQUE INDEX uq_subscriptions_portal_token (portal_token)");
+            }
+            $this->db->query(
+                "UPDATE subscriptions SET portal_token = LOWER(SHA2(CONCAT(id, '-', UUID(), '-', RAND()), 256)) WHERE portal_token IS NULL OR portal_token = ''"
+            );
+        }
+
         $this->db->query(
             "INSERT INTO settings (setting_key,setting_value) VALUES ('schema_version',?) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value)",
             [(string) self::VERSION]
