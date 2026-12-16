@@ -8,7 +8,7 @@ use App\Core\Database;
 
 final class MigrationService
 {
-    private const VERSION = 21;
+    private const VERSION = 22;
 
     public function __construct(private readonly Database $db)
     {
@@ -1273,6 +1273,79 @@ final class MigrationService
             }
             if (!$this->columnExists('daily_recurring_commitments', 'exchange_rate')) {
                 $this->optionalDdl("ALTER TABLE daily_recurring_commitments ADD COLUMN exchange_rate DECIMAL(10,4) NULL DEFAULT NULL AFTER original_amount");
+            }
+        }
+        if ($version < 22) {
+            if (!$this->columnExists('clients', 'stripe_customer_id')) {
+                $this->optionalDdl("ALTER TABLE clients ADD COLUMN stripe_customer_id VARCHAR(80) NULL AFTER document");
+            }
+            if (!$this->indexExists('clients', 'uq_clients_stripe_customer')) {
+                $this->optionalDdl("ALTER TABLE clients ADD UNIQUE INDEX uq_clients_stripe_customer (stripe_customer_id)");
+            }
+
+            if (!$this->columnExists('subscriptions', 'stripe_subscription_id')) {
+                $this->optionalDdl("ALTER TABLE subscriptions ADD COLUMN stripe_subscription_id VARCHAR(80) NULL AFTER payment_link");
+            }
+            if (!$this->columnExists('subscriptions', 'stripe_checkout_session_id')) {
+                $this->optionalDdl("ALTER TABLE subscriptions ADD COLUMN stripe_checkout_session_id VARCHAR(120) NULL AFTER stripe_subscription_id");
+            }
+            if (!$this->columnExists('subscriptions', 'stripe_fee_passthrough')) {
+                $this->optionalDdl("ALTER TABLE subscriptions ADD COLUMN stripe_fee_passthrough TINYINT(1) NULL DEFAULT NULL AFTER discount");
+            }
+            if (!$this->columnExists('subscriptions', 'stripe_fee_amount')) {
+                $this->optionalDdl("ALTER TABLE subscriptions ADD COLUMN stripe_fee_amount DECIMAL(15,2) NOT NULL DEFAULT 0 AFTER stripe_fee_passthrough");
+            }
+            if (!$this->columnExists('subscriptions', 'stripe_gross_amount')) {
+                $this->optionalDdl("ALTER TABLE subscriptions ADD COLUMN stripe_gross_amount DECIMAL(15,2) NULL AFTER stripe_fee_amount");
+            }
+            if (!$this->indexExists('subscriptions', 'idx_subscriptions_stripe_sub')) {
+                $this->optionalDdl("ALTER TABLE subscriptions ADD INDEX idx_subscriptions_stripe_sub (stripe_subscription_id)");
+            }
+
+            if (!$this->columnExists('payments', 'stripe_invoice_id')) {
+                $this->optionalDdl("ALTER TABLE payments ADD COLUMN stripe_invoice_id VARCHAR(80) NULL AFTER external_reference");
+            }
+            if (!$this->columnExists('payments', 'stripe_payment_intent_id')) {
+                $this->optionalDdl("ALTER TABLE payments ADD COLUMN stripe_payment_intent_id VARCHAR(80) NULL AFTER stripe_invoice_id");
+            }
+            if (!$this->columnExists('payments', 'stripe_charge_id')) {
+                $this->optionalDdl("ALTER TABLE payments ADD COLUMN stripe_charge_id VARCHAR(80) NULL AFTER stripe_payment_intent_id");
+            }
+            if (!$this->indexExists('payments', 'uq_payments_stripe_invoice')) {
+                $this->optionalDdl("ALTER TABLE payments ADD UNIQUE INDEX uq_payments_stripe_invoice (stripe_invoice_id)");
+            }
+
+            $this->db->query(
+                "CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+                    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                    event_id VARCHAR(120) NOT NULL UNIQUE,
+                    event_type VARCHAR(100) NOT NULL,
+                    status ENUM('processed','ignored','failed') NOT NULL DEFAULT 'processed',
+                    error_message TEXT NULL,
+                    payload_json LONGTEXT NULL,
+                    processed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_stripe_webhook_type (event_type, processed_at),
+                    INDEX idx_stripe_webhook_status (status, processed_at)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
+            );
+
+            $stripeDefaults = [
+                'stripe_enabled' => '0',
+                'stripe_mode' => 'test',
+                'stripe_publishable_key' => '',
+                'stripe_secret_key' => '',
+                'stripe_webhook_secret' => '',
+                'stripe_fee_passthrough_enabled' => '0',
+                'stripe_fee_brl_pct' => '3.99',
+                'stripe_fee_brl_fixed' => '0.39',
+                'stripe_fee_usd_pct' => '4.90',
+                'stripe_fee_usd_fixed' => '0.30',
+            ];
+            foreach ($stripeDefaults as $key => $value) {
+                $this->db->query(
+                    'INSERT INTO settings (setting_key,setting_value) VALUES (?,?) ON DUPLICATE KEY UPDATE setting_key=VALUES(setting_key)',
+                    [$key, $value]
+                );
             }
         }
         $this->db->query(

@@ -9,6 +9,7 @@ use App\Core\Csrf;
 use App\Core\Database;
 use App\Core\Flash;
 use App\Services\ExchangeRateService;
+use App\Services\StripeService;
 use App\Services\WhatsAppReminderService;
 use RuntimeException;
 
@@ -71,6 +72,11 @@ final class ActionHandler
                 'refresh_rate' => $this->refreshRate(),
                 'reset_dashboard_card' => $this->resetDashboardCard(),
                 'save_settings' => $this->saveSettings(),
+                'save_stripe_settings' => $this->saveStripeSettings(),
+                'test_stripe_connection' => $this->testStripeConnection(),
+                'create_stripe_checkout' => $this->createStripeCheckout(),
+                'create_stripe_portal' => $this->createStripePortal(),
+                'sync_stripe_subscription' => $this->syncStripeSubscription(),
                 'save_whatsapp_reminders' => $this->saveWhatsAppReminders(),
                 'test_whatsapp_connection' => $this->testWhatsAppConnection(),
                 'send_whatsapp_test' => $this->sendWhatsAppTest(),
@@ -931,9 +937,25 @@ final class ActionHandler
         if ($paymentLink !== null && (!filter_var($paymentLink, FILTER_VALIDATE_URL) || !preg_match('#^https?://#i', $paymentLink))) {
             throw new RuntimeException('Informe um link de pagamento HTTP/HTTPS válido.');
         }
+
+        $quantity = max(1, (int) ($_POST['quantity'] ?? 1));
+        $currency = $this->choice('currency', ['BRL', 'USD']);
+        $unitPrice = normalize_decimal($_POST['unit_price'] ?? 0);
+        $discount = max(0, normalize_decimal($_POST['discount'] ?? 0));
+
+        $rawPassthrough = trim((string) ($_POST['stripe_fee_passthrough'] ?? ''));
+        $stripeFeePassthrough = match ($rawPassthrough) {
+            '1' => 1,
+            '0' => 0,
+            default => null,
+        };
+        $netAmount = max(0.0, ($unitPrice * $quantity) - $discount);
+        $passthroughOverride = $stripeFeePassthrough === null ? null : ($stripeFeePassthrough === 1);
+        $feeCalc = (new StripeService($this->db))->calculateFeePassthrough($netAmount, $currency, $passthroughOverride);
+
         $params = [
-            $clientId, $productId, max(1, (int) ($_POST['quantity'] ?? 1)), $this->choice('currency', ['BRL','USD']),
-            normalize_decimal($_POST['unit_price'] ?? 0), max(0, normalize_decimal($_POST['discount'] ?? 0)), $status,
+            $clientId, $productId, $quantity, $currency,
+            $unitPrice, $discount, $stripeFeePassthrough, $feeCalc['fee_amount'], $feeCalc['gross_amount'], $status,
             $this->required('start_date', 'Informe a data de início.'), $this->nullable('next_billing_date'), $canceledAt,
             $this->nullable('payment_method'), $paymentLink, $this->nullable('notes'),
         ];
@@ -944,7 +966,7 @@ final class ActionHandler
                 if (!$previous) {
                     throw new RuntimeException('A assinatura não existe mais. Atualize a página.');
                 }
-                $db->query('UPDATE subscriptions SET client_id=?, product_id=?, quantity=?, currency=?, unit_price=?, discount=?, status=?, start_date=?, next_billing_date=?, canceled_at=?, payment_method=?, payment_link=?, notes=? WHERE id=?', $params);
+                $db->query('UPDATE subscriptions SET client_id=?, product_id=?, quantity=?, currency=?, unit_price=?, discount=?, stripe_fee_passthrough=?, stripe_fee_amount=?, stripe_gross_amount=?, status=?, start_date=?, next_billing_date=?, canceled_at=?, payment_method=?, payment_link=?, notes=? WHERE id=?', $params);
                 $this->syncSubscriptionBadges($db, $id, $badgeIds);
                 $current = $db->fetch('SELECT s.*,p.name product FROM subscriptions s JOIN products p ON p.id=s.product_id WHERE s.id=?', [$id]);
                 $eventType = (int) $previous['product_id'] !== (int) $current['product_id'] ? 'plan_change' : 'subscription_update';
@@ -960,7 +982,7 @@ final class ActionHandler
             });
         } else {
             $this->db->transaction(function (Database $db) use (&$id, $params, $badgeIds): void {
-                $id = $db->insert('INSERT INTO subscriptions (client_id, product_id, quantity, currency, unit_price, discount, status, start_date, next_billing_date, canceled_at, payment_method, payment_link, notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)', $params);
+                $id = $db->insert('INSERT INTO subscriptions (client_id, product_id, quantity, currency, unit_price, discount, stripe_fee_passthrough, stripe_fee_amount, stripe_gross_amount, status, start_date, next_billing_date, canceled_at, payment_method, payment_link, notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', $params);
                 $this->syncSubscriptionBadges($db, $id, $badgeIds);
                 $current = $db->fetch('SELECT s.*,p.name product FROM subscriptions s JOIN products p ON p.id=s.product_id WHERE s.id=?', [$id]);
                 $details = ['current' => $current];
@@ -1543,6 +1565,108 @@ final class ActionHandler
         audit($this->db, 'update', 'settings');
         Flash::add('success', 'Configurações salvas.');
         return '?page=settings';
+    }
+
+    private function saveStripeSettings(): string
+    {
+        if (!$this->auth->isAdmin()) {
+            throw new RuntimeException('Somente administradores podem configurar a integração Stripe.');
+        }
+
+        (new StripeService($this->db))->saveSettings($_POST);
+        audit($this->db, 'update', 'stripe_settings', null, [
+            'stripe_enabled' => isset($_POST['stripe_enabled']) && (string) $_POST['stripe_enabled'] === '1',
+            'stripe_mode' => strtolower(trim((string) ($_POST['stripe_mode'] ?? 'test'))) === 'live' ? 'live' : 'test',
+            'stripe_fee_passthrough_enabled' => isset($_POST['stripe_fee_passthrough_enabled']) && (string) $_POST['stripe_fee_passthrough_enabled'] === '1',
+        ]);
+        Flash::add('success', 'Configurações da Stripe salvas com sucesso.');
+        return $this->returnUrl('?page=settings#stripe');
+    }
+
+    private function testStripeConnection(): string
+    {
+        if (!$this->auth->isAdmin()) {
+            throw new RuntimeException('Somente administradores podem testar a integração Stripe.');
+        }
+
+        $account = (new StripeService($this->db))->testConnection();
+        audit($this->db, 'test', 'stripe_connection', null, $account);
+        Flash::add(
+            'success',
+            sprintf(
+                'Stripe conectada! Conta %s (%s · %s) · Cobranças: %s · Repasses: %s.',
+                $account['id'] ?: '—',
+                $account['country'] ?: '—',
+                $account['default_currency'] ?: '—',
+                $account['charges_enabled'] ? 'Ativas' : 'Pendentes',
+                $account['payouts_enabled'] ? 'Ativos' : 'Pendentes'
+            )
+        );
+        return $this->returnUrl('?page=settings#stripe');
+    }
+
+    private function createStripeCheckout(): string
+    {
+        $id = $this->id(true);
+        $result = (new StripeService($this->db))->createSubscriptionCheckout($id, $this->resolveAppUrl());
+        audit($this->db, 'stripe_checkout', 'subscription', $id, [
+            'session_id' => $result['session_id'],
+            'customer_id' => $result['customer_id'],
+            'fee_amount' => $result['fee']['fee_amount'] ?? 0,
+            'gross_amount' => $result['fee']['gross_amount'] ?? 0,
+        ]);
+        Flash::add('success', 'Checkout Stripe gerado e salvo como link de pagamento da assinatura.');
+        return $this->returnUrl('?page=subscriptions');
+    }
+
+    private function createStripePortal(): string
+    {
+        $clientId = (int) ($_POST['client_id'] ?? 0);
+        if ($clientId < 1) {
+            $subId = (int) ($_POST['id'] ?? 0);
+            if ($subId > 0) {
+                $clientId = (int) $this->db->value('SELECT client_id FROM subscriptions WHERE id = ?', [$subId]);
+            }
+        }
+        if ($clientId < 1) {
+            throw new RuntimeException('Cliente inválido para abrir o Portal Stripe.');
+        }
+
+        $returnUrl = $this->resolveAppUrl() . '/index.php?page=subscriptions';
+        $portal = (new StripeService($this->db))->createBillingPortalSession($clientId, $returnUrl);
+        if (empty($portal['url'])) {
+            throw new RuntimeException('A Stripe não retornou a URL do Portal do Cliente.');
+        }
+
+        audit($this->db, 'stripe_portal', 'client', $clientId, [
+            'portal_id' => $portal['id'],
+            'customer_id' => $portal['customer_id'],
+        ]);
+        redirect($portal['url']);
+    }
+
+    private function syncStripeSubscription(): string
+    {
+        $id = $this->id(true);
+        $sync = (new StripeService($this->db))->syncSubscription($id);
+        audit($this->db, 'stripe_sync', 'subscription', $id, $sync);
+        Flash::add(
+            'success',
+            sprintf('Assinatura sincronizada com a Stripe (status: %s).', status_label($sync['crm_status']))
+        );
+        return $this->returnUrl('?page=subscriptions');
+    }
+
+    private function resolveAppUrl(): string
+    {
+        $configured = rtrim((string) ($GLOBALS['config']['app']['url'] ?? ''), '/');
+        if ($configured !== '') {
+            return $configured;
+        }
+        $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
+        $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
+        $basePath = rtrim(str_replace('\\', '/', dirname((string) ($_SERVER['SCRIPT_NAME'] ?? '/index.php'))), '/');
+        return $scheme . '://' . $host . ($basePath !== '' && $basePath !== '.' ? $basePath : '');
     }
 
     private function resetDashboardCard(): string

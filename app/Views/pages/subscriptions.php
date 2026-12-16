@@ -28,6 +28,12 @@ if (!function_exists('format_whatsapp_renewal_receipt')) {
 }
 
 $buFilter = $buFilter ?? (isset($_GET['bu']) && $_GET['bu'] !== '' ? (int) $_GET['bu'] : null);
+$stripeEnabled = setting($db, 'stripe_enabled', '0') === '1';
+$stripeFeeGlobalEnabled = setting($db, 'stripe_fee_passthrough_enabled', '0') === '1';
+$stripeFeeBrlPct = (float) setting($db, 'stripe_fee_brl_pct', '3.99');
+$stripeFeeBrlFixed = (float) setting($db, 'stripe_fee_brl_fixed', '0.39');
+$stripeFeeUsdPct = (float) setting($db, 'stripe_fee_usd_pct', '4.90');
+$stripeFeeUsdFixed = (float) setting($db, 'stripe_fee_usd_fixed', '0.30');
 $search = trim((string) ($_GET['q'] ?? ''));
 $status = (string) ($_GET['status'] ?? '');
 $dueFilter = (string) ($_GET['due'] ?? '');
@@ -406,6 +412,23 @@ if ($historyId > 0) {
     $dueIcon = match ($urgency) { 'overdue'=>'!', 'today'=>'●', 'tomorrow'=>'→', 'two-days'=>'2', 'week'=>'◷', default=>'◇' };
     $canRenewIndividual = $auth->canWrite();
     $itemServiceBadges = $serviceBadgesBySubscription[(int) $item['id']] ?? [];
+    $stripeSubId = trim((string) ($item['stripe_subscription_id'] ?? ''));
+    $stripeSessionId = trim((string) ($item['stripe_checkout_session_id'] ?? ''));
+    $itemPassthroughRaw = $item['stripe_fee_passthrough'] ?? null;
+    $itemPassthroughActive = $itemPassthroughRaw === null ? $stripeFeeGlobalEnabled : ((int) $itemPassthroughRaw === 1);
+    $itemNet = max(0.0, (float) $item['recurring_value']);
+    $itemFee = (float) ($item['stripe_fee_amount'] ?? 0);
+    $itemGross = $item['stripe_gross_amount'] !== null ? (float) $item['stripe_gross_amount'] : $itemNet;
+    if ($itemPassthroughActive && $itemNet > 0 && ($item['stripe_gross_amount'] === null || $itemFee <= 0)) {
+        $pct = (($item['currency'] === 'USD' ? $stripeFeeUsdPct : $stripeFeeBrlPct)) / 100;
+        $fixed = $item['currency'] === 'USD' ? $stripeFeeUsdFixed : $stripeFeeBrlFixed;
+        if ($pct >= 0 && $pct < 1) {
+            $grossCents = (int) round((($itemNet + $fixed) / (1 - $pct)) * 100);
+            $netCents = (int) round($itemNet * 100);
+            $itemGross = $grossCents / 100;
+            $itemFee = max(0, $grossCents - $netCents) / 100;
+        }
+    }
 ?>
 <tr class="subscription-row urgency-<?= h($urgency) ?>">
     <td>
@@ -426,11 +449,55 @@ if ($historyId > 0) {
             </span>
         <?php if ($canRenewIndividual): ?></a><?php else: ?></div><?php endif; ?>
     </td>
-    <td><b><?= money($item['recurring_value'], $item['currency']) ?></b><small class="block"><?= (int) $item['quantity'] ?> unidade(s)</small></td>
+    <td>
+        <b><?= money($item['recurring_value'], $item['currency']) ?></b>
+        <small class="block"><?= (int) $item['quantity'] ?> unidade(s)</small>
+        <?php if ($itemPassthroughActive && $itemNet > 0): ?>
+            <small class="block" style="color: #10b981;" title="Valor bruto cobrado no Stripe com repasse da taxa">c/ taxa Stripe: <?= money($itemGross, $item['currency']) ?> (+<?= money($itemFee, $item['currency']) ?>)</small>
+        <?php endif; ?>
+    </td>
     <td><?= cycle_label($item['billing_cycle']) ?></td>
     <td><div class="due-date-cell <?= h($urgency) ?>"><span><?= $dueIcon ?></span><div><b><?= date_br($item['next_billing_date']) ?></b><small><?= h($dueLabel) ?></small></div></div></td>
-    <td><span class="badge <?= status_class($item['status']) ?>"><?= status_label($item['status']) ?></span></td>
-    <td><div class="row-actions"><a href="?page=subscriptions&history=<?= (int) $item['id'] ?>" title="Histórico">Histórico</a><?php if ($auth->canWrite()): ?><a class="row-badge-action" href="?page=subscriptions&badges=<?= (int) $item['id'] ?>" title="Vincular badges"><?= service_badge_icon('sparkles') ?><span>Badges</span></a><a class="row-action" href="?page=subscriptions&edit=<?= (int) $item['id'] ?>" title="Editar assinatura">•••</a><?php endif; ?></div></td>
+    <td>
+        <span class="badge <?= status_class($item['status']) ?>"><?= status_label($item['status']) ?></span>
+        <?php if ($stripeSubId !== ''): ?>
+            <small class="block" style="margin-top: 4px;"><span class="badge success" title="Vinculada ao Stripe: <?= h($stripeSubId) ?>">⚡ Stripe</span></small>
+        <?php elseif ($stripeSessionId !== ''): ?>
+            <small class="block" style="margin-top: 4px;"><span class="badge warning" title="Checkout Stripe gerado, aguardando pagamento">⏳ Checkout</span></small>
+        <?php endif; ?>
+    </td>
+    <td>
+        <div class="row-actions">
+            <a href="?page=subscriptions&history=<?= (int) $item['id'] ?>" title="Histórico">Histórico</a>
+            <?php if ($auth->canWrite()): ?>
+                <a class="row-badge-action" href="?page=subscriptions&badges=<?= (int) $item['id'] ?>" title="Vincular badges"><?= service_badge_icon('sparkles') ?><span>Badges</span></a>
+                <form method="post" style="display:inline;margin:0;">
+                    <?= csrf_field() ?>
+                    <input type="hidden" name="action" value="create_stripe_checkout">
+                    <input type="hidden" name="id" value="<?= (int) $item['id'] ?>">
+                    <input type="hidden" name="_return" value="<?= h($_SERVER['REQUEST_URI']) ?>">
+                    <button type="submit" class="text-button" title="Gerar link de checkout recorrente no Stripe">Gerar Checkout Stripe</button>
+                </form>
+                <?php if ($stripeSubId !== ''): ?>
+                    <form method="post" style="display:inline;margin:0;">
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="action" value="create_stripe_portal">
+                        <input type="hidden" name="id" value="<?= (int) $item['id'] ?>">
+                        <input type="hidden" name="_return" value="<?= h($_SERVER['REQUEST_URI']) ?>">
+                        <button type="submit" class="text-button" title="Abrir Portal do Cliente no Stripe">Portal do Cliente</button>
+                    </form>
+                    <form method="post" style="display:inline;margin:0;">
+                        <?= csrf_field() ?>
+                        <input type="hidden" name="action" value="sync_stripe_subscription">
+                        <input type="hidden" name="id" value="<?= (int) $item['id'] ?>">
+                        <input type="hidden" name="_return" value="<?= h($_SERVER['REQUEST_URI']) ?>">
+                        <button type="submit" class="text-button" title="Sincronizar status e próxima cobrança com o Stripe">Sincronizar Stripe</button>
+                    </form>
+                <?php endif; ?>
+                <a class="row-action" href="?page=subscriptions&edit=<?= (int) $item['id'] ?>" title="Editar assinatura">•••</a>
+            <?php endif; ?>
+        </div>
+    </td>
 </tr>
 <?php endforeach; ?>
 </tbody></table></div><?= render_pagination($pagination) ?></section>
@@ -644,6 +711,23 @@ if ($historyId > 0) {
             <label>Valor unitário<input name="unit_price" type="number" step="0.01" min="0" required value="<?= decimal_input($edit['unit_price'] ?? 0) ?>" data-sub-price></label>
             <label>Quantidade<input name="quantity" type="number" min="1" required value="<?= (int) ($edit['quantity'] ?? 1) ?>"></label>
             <label>Desconto total<input name="discount" type="number" step="0.01" min="0" value="<?= decimal_input($edit['discount'] ?? 0) ?>"></label>
+            <?php
+            $editPassthrough = $edit['stripe_fee_passthrough'] ?? null;
+            $editPassthroughStr = ($editPassthrough === null || $editPassthrough === '') ? '' : ((int) $editPassthrough === 1 ? '1' : '0');
+            ?>
+            <label class="span-2">
+                Repasse da Taxa Stripe
+                <select name="stripe_fee_passthrough" data-sub-stripe-passthrough>
+                    <option value="" <?= $editPassthroughStr === '' ? 'selected' : '' ?>>Padrão global (<?= $stripeFeeGlobalEnabled ? 'Repassar taxa' : 'Absorver taxa' ?>)</option>
+                    <option value="1" <?= $editPassthroughStr === '1' ? 'selected' : '' ?>>Sim — cliente paga a taxa</option>
+                    <option value="0" <?= $editPassthroughStr === '0' ? 'selected' : '' ?>>Não — absorver taxa</option>
+                </select>
+            </label>
+            <div class="span-2" data-sub-stripe-preview data-global-enabled="<?= $stripeFeeGlobalEnabled ? '1' : '0' ?>" data-brl-pct="<?= h((string) $stripeFeeBrlPct) ?>" data-brl-fixed="<?= h((string) $stripeFeeBrlFixed) ?>" data-usd-pct="<?= h((string) $stripeFeeUsdPct) ?>" data-usd-fixed="<?= h((string) $stripeFeeUsdFixed) ?>" style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.09); border-radius: 8px; padding: 0.75rem 1rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 0.75rem;">
+                <div><small class="muted" style="display: block;">Valor Líquido</small><strong data-sub-preview-net>R$ 0,00</strong></div>
+                <div><small class="muted" style="display: block;">Taxa Stripe estimada</small><strong data-sub-preview-fee>R$ 0,00</strong></div>
+                <div><small class="muted" style="display: block;">Total Cobrado do Cliente</small><strong data-sub-preview-gross style="color: #10b981;">R$ 0,00</strong></div>
+            </div>
             <label>Data de início<input name="start_date" type="date" required value="<?= h($edit['start_date'] ?? date('Y-m-d')) ?>"></label>
             <label>Próxima cobrança<input name="next_billing_date" type="date" value="<?= h($edit['next_billing_date'] ?? date('Y-m-d', strtotime('+1 month'))) ?>"></label>
             <label>Status<select name="status"><option value="active" <?= ($edit['status'] ?? 'active') === 'active' ? 'selected' : '' ?>>Ativa</option><option value="trial" <?= ($edit['status'] ?? '') === 'trial' ? 'selected' : '' ?>>Teste</option><option value="past_due" <?= ($edit['status'] ?? '') === 'past_due' ? 'selected' : '' ?>>Em atraso</option><option value="paused" <?= ($edit['status'] ?? '') === 'paused' ? 'selected' : '' ?>>Pausada</option><option value="canceled" <?= ($edit['status'] ?? '') === 'canceled' ? 'selected' : '' ?>>Cancelada</option></select></label>
@@ -671,6 +755,58 @@ if ($historyId > 0) {
         <?php if ($edit && $auth->canWrite()): ?>
             <form method="post" class="danger-zone" data-confirm="Excluir esta assinatura?"><?= csrf_field() ?><input type="hidden" name="action" value="delete_subscription"><input type="hidden" name="id" value="<?= (int) $edit['id'] ?>"><button>Excluir assinatura</button></form>
         <?php endif; ?>
+        <script>
+        (() => {
+            const form = document.querySelector('[data-subscription-form]');
+            const preview = form?.querySelector('[data-sub-stripe-preview]');
+            if (!form || !preview) return;
+
+            const netOut = preview.querySelector('[data-sub-preview-net]');
+            const feeOut = preview.querySelector('[data-sub-preview-fee]');
+            const grossOut = preview.querySelector('[data-sub-preview-gross]');
+            const globalEnabled = preview.dataset.globalEnabled === '1';
+            const brlPct = parseFloat(preview.dataset.brlPct || '3.99') || 0;
+            const brlFixed = parseFloat(preview.dataset.brlFixed || '0.39') || 0;
+            const usdPct = parseFloat(preview.dataset.usdPct || '4.90') || 0;
+            const usdFixed = parseFloat(preview.dataset.usdFixed || '0.30') || 0;
+
+            const fmt = (val, cur) => {
+                const prefix = cur === 'USD' ? 'US$ ' : 'R$ ';
+                return prefix + val.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            };
+
+            const updatePreview = () => {
+                const cur = form.querySelector('[name="currency"]')?.value === 'USD' ? 'USD' : 'BRL';
+                const unit = Math.max(0, parseFloat(form.querySelector('[name="unit_price"]')?.value || '0') || 0);
+                const qty = Math.max(1, parseInt(form.querySelector('[name="quantity"]')?.value || '1', 10) || 1);
+                const disc = Math.max(0, parseFloat(form.querySelector('[name="discount"]')?.value || '0') || 0);
+                const override = form.querySelector('[name="stripe_fee_passthrough"]')?.value ?? '';
+
+                const net = Math.max(0, (unit * qty) - disc);
+                const active = override === '1' || (override === '' && globalEnabled);
+                const pct = Math.min(0.9999, Math.max(0, (cur === 'USD' ? usdPct : brlPct) / 100));
+                const fixed = Math.max(0, cur === 'USD' ? usdFixed : brlFixed);
+
+                let fee = 0;
+                let gross = net;
+                if (active && net > 0) {
+                    const netCents = Math.round(net * 100);
+                    const totalCents = Math.round(((net + fixed) / (1 - pct)) * 100);
+                    fee = Math.max(0, totalCents - netCents) / 100;
+                    gross = totalCents / 100;
+                }
+                if (netOut) netOut.textContent = fmt(net, cur);
+                if (feeOut) feeOut.textContent = fmt(fee, cur);
+                if (grossOut) grossOut.textContent = fmt(gross, cur);
+            };
+
+            form.querySelectorAll('input, select').forEach((el) => {
+                el.addEventListener('input', updatePreview);
+                el.addEventListener('change', () => setTimeout(updatePreview, 0));
+            });
+            updatePreview();
+        })();
+        </script>
     </section>
 </div>
 <?php endif; ?>

@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS clients (
     phone VARCHAR(50) NULL,
     whatsapp_reminders_enabled TINYINT(1) NOT NULL DEFAULT 1,
     document VARCHAR(60) NULL,
+    stripe_customer_id VARCHAR(80) NULL,
     country ENUM('BR','US') NOT NULL DEFAULT 'BR',
     preferred_currency ENUM('BRL','USD') NOT NULL DEFAULT 'BRL',
     status ENUM('lead','active','inactive') NOT NULL DEFAULT 'active',
@@ -84,7 +85,8 @@ CREATE TABLE IF NOT EXISTS clients (
     INDEX idx_clients_name (name),
     INDEX idx_clients_email (email),
     INDEX idx_clients_bu (business_unit_id),
-    INDEX idx_clients_deleted (deleted_at)
+    INDEX idx_clients_deleted (deleted_at),
+    UNIQUE INDEX uq_clients_stripe_customer (stripe_customer_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS products (
@@ -119,12 +121,17 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     currency ENUM('BRL','USD') NOT NULL DEFAULT 'BRL',
     unit_price DECIMAL(15,2) NOT NULL,
     discount DECIMAL(15,2) NOT NULL DEFAULT 0,
+    stripe_fee_passthrough TINYINT(1) NULL DEFAULT NULL,
+    stripe_fee_amount DECIMAL(15,2) NOT NULL DEFAULT 0,
+    stripe_gross_amount DECIMAL(15,2) NULL,
     status ENUM('trial','active','past_due','paused','canceled') NOT NULL DEFAULT 'active',
     start_date DATE NOT NULL,
     next_billing_date DATE NULL,
     canceled_at DATE NULL,
     payment_method VARCHAR(80) NULL,
     payment_link VARCHAR(1000) NULL,
+    stripe_subscription_id VARCHAR(80) NULL,
+    stripe_checkout_session_id VARCHAR(120) NULL,
     notes TEXT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -132,7 +139,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     CONSTRAINT fk_subscriptions_product FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE RESTRICT,
     INDEX idx_subscriptions_status (status),
     INDEX idx_subscriptions_next_billing (next_billing_date),
-    INDEX idx_subscriptions_client (client_id)
+    INDEX idx_subscriptions_client (client_id),
+    INDEX idx_subscriptions_stripe_sub (stripe_subscription_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS service_badges (
@@ -199,6 +207,9 @@ CREATE TABLE IF NOT EXISTS payments (
     settlement_date DATE NULL,
     payment_method VARCHAR(80) NULL,
     external_reference VARCHAR(120) NULL,
+    stripe_invoice_id VARCHAR(80) NULL,
+    stripe_payment_intent_id VARCHAR(80) NULL,
+    stripe_charge_id VARCHAR(80) NULL,
     notes TEXT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -212,7 +223,8 @@ CREATE TABLE IF NOT EXISTS payments (
     INDEX idx_payments_client (client_id),
     INDEX idx_payments_subscription (subscription_id),
     INDEX idx_payments_bu (business_unit_id),
-    INDEX idx_payments_category (category_id)
+    INDEX idx_payments_category (category_id),
+    UNIQUE INDEX uq_payments_stripe_invoice (stripe_invoice_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS subscription_events (
@@ -496,7 +508,17 @@ INSERT INTO settings (setting_key, setting_value) VALUES
 ('whatsapp_support_phone', ''),
 ('whatsapp_test_phone', ''),
 ('whatsapp_test_country', 'BR'),
-('schema_version', '21')
+('stripe_enabled', '0'),
+('stripe_mode', 'test'),
+('stripe_publishable_key', ''),
+('stripe_secret_key', ''),
+('stripe_webhook_secret', ''),
+('stripe_fee_passthrough_enabled', '0'),
+('stripe_fee_brl_pct', '3.99'),
+('stripe_fee_brl_fixed', '0.39'),
+('stripe_fee_usd_pct', '4.90'),
+('stripe_fee_usd_fixed', '0.30'),
+('schema_version', '22')
 ON DUPLICATE KEY UPDATE setting_key = VALUES(setting_key);
 
 INSERT INTO whatsapp_automation_steps
@@ -628,6 +650,18 @@ CREATE TABLE IF NOT EXISTS daily_recurring_commitments (
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     CONSTRAINT fk_daily_rec_cat FOREIGN KEY (category_id) REFERENCES daily_categories(id) ON DELETE SET NULL,
     INDEX idx_daily_rec_active (active, due_day)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    event_id VARCHAR(120) NOT NULL UNIQUE,
+    event_type VARCHAR(100) NOT NULL,
+    status ENUM('processed','ignored','failed') NOT NULL DEFAULT 'processed',
+    error_message TEXT NULL,
+    payload_json LONGTEXT NULL,
+    processed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_stripe_webhook_type (event_type, processed_at),
+    INDEX idx_stripe_webhook_status (status, processed_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 SET FOREIGN_KEY_CHECKS = 1;
