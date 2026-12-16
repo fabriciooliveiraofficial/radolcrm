@@ -332,6 +332,97 @@ final class StripeService
         ];
     }
 
+    public function createOneOffCheckout(int $paymentId, string $appUrl, ?string $returnBaseUrl = null): array
+    {
+        $payment = $this->db->fetch(
+            'SELECT p.id, p.client_id, p.description, p.base_amount, p.amount, p.currency,
+                    p.stripe_fee_passthrough, p.portal_token, c.name AS client_name
+             FROM payments p
+             INNER JOIN clients c ON c.id = p.client_id
+             WHERE p.id = ?',
+            [$paymentId]
+        );
+        if (!$payment) {
+            throw new RuntimeException('Cobrança não encontrada.');
+        }
+
+        $currency = strtoupper((string) ($payment['currency'] ?? 'BRL'));
+        $netAmount = (float) ($payment['base_amount'] ?? $payment['amount']);
+        if ($netAmount <= 0) {
+            throw new RuntimeException('O valor da cobrança deve ser maior que zero para gerar o checkout.');
+        }
+
+        $passthroughOverride = $payment['stripe_fee_passthrough'] === null
+            ? null
+            : ((int) $payment['stripe_fee_passthrough'] === 1);
+        $fee = $this->calculateFeePassthrough($netAmount, $currency, $passthroughOverride);
+
+        $customerId = $this->ensureCustomer((int) $payment['client_id']);
+
+        $baseUrl = rtrim($appUrl, '/');
+        $cleanReturnBase = $returnBaseUrl !== null ? trim($returnBaseUrl) : '';
+        if ($cleanReturnBase !== '') {
+            $sep = str_contains($cleanReturnBase, '?') ? '&' : '?';
+            $successUrl = $cleanReturnBase . $sep . 'stripe=success&session_id={CHECKOUT_SESSION_ID}';
+            $cancelUrl = $cleanReturnBase . $sep . 'stripe=cancel';
+        } else {
+            $successUrl = $baseUrl . '/index.php?page=payments&stripe=success&session_id={CHECKOUT_SESSION_ID}';
+            $cancelUrl = $baseUrl . '/index.php?page=payments&stripe=cancel&payment_id=' . $paymentId;
+        }
+
+        $desc = trim((string) ($payment['description'] ?? ''));
+        $clientName = trim((string) ($payment['client_name'] ?? ''));
+        $productName = $desc !== ''
+            ? $desc
+            : ('Cobrança #' . $paymentId . ($clientName !== '' ? ' - ' . $clientName : ''));
+
+        $params = [
+            'mode' => 'payment',
+            'payment_method_types[0]' => 'card',
+            'customer' => $customerId,
+            'client_reference_id' => 'pay_' . $paymentId,
+            'success_url' => $successUrl,
+            'cancel_url' => $cancelUrl,
+            'line_items[0][quantity]' => 1,
+            'line_items[0][price_data][currency]' => strtolower($currency),
+            'line_items[0][price_data][unit_amount]' => $fee['gross_cents'],
+            'line_items[0][price_data][product_data][name]' => $productName,
+            'metadata[crm_payment_id]' => (string) $paymentId,
+            'metadata[net_cents]' => (string) $fee['net_cents'],
+            'metadata[fee_cents]' => (string) $fee['fee_cents'],
+            'metadata[fee_passthrough]' => $fee['enabled'] ? '1' : '0',
+            'payment_intent_data[metadata][crm_payment_id]' => (string) $paymentId,
+        ];
+
+        $session = $this->request('POST', '/checkout/sessions', $params);
+        $sessionId = (string) ($session['id'] ?? '');
+        $checkoutUrl = (string) ($session['url'] ?? '');
+        if ($sessionId === '' || $checkoutUrl === '') {
+            throw new RuntimeException('A Stripe não retornou a URL da sessão de checkout.');
+        }
+
+        $this->db->query(
+            'UPDATE payments
+             SET stripe_checkout_session_id = ?,
+                 payment_link = ?,
+                 amount = ?
+             WHERE id = ?',
+            [
+                $sessionId,
+                $checkoutUrl,
+                $fee['gross_amount'],
+                $paymentId,
+            ]
+        );
+
+        return [
+            'id' => $sessionId,
+            'url' => $checkoutUrl,
+            'customer_id' => $customerId,
+            'fee' => $fee,
+        ];
+    }
+
     public function createBillingPortalSession(int $clientId, string $returnUrl): array
     {
         $customerId = $this->ensureCustomer($clientId);

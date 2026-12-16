@@ -8,7 +8,7 @@ use App\Core\Database;
 
 final class MigrationService
 {
-    private const VERSION = 24;
+    private const VERSION = 25;
 
     public function __construct(private readonly Database $db)
     {
@@ -1371,6 +1371,24 @@ final class MigrationService
                    AND p.renewal_end_date IS NOT NULL
                    AND s.next_billing_date = p.renewal_end_date"
             );
+        }
+
+        if ($version < 25) {
+            if (!$this->columnExists('payments', 'portal_token')) {
+                $this->optionalDdl("ALTER TABLE payments ADD COLUMN portal_token VARCHAR(64) NULL AFTER stripe_charge_id");
+            }
+            if (!$this->indexExists('payments', 'uq_payments_portal_token')) {
+                $this->optionalDdl("ALTER TABLE payments ADD UNIQUE INDEX uq_payments_portal_token (portal_token)");
+            }
+            if (!$this->columnExists('payments', 'stripe_checkout_session_id')) {
+                $this->optionalDdl("ALTER TABLE payments ADD COLUMN stripe_checkout_session_id VARCHAR(120) NULL AFTER portal_token");
+            }
+            if (!$this->columnExists('payments', 'payment_link')) {
+                $this->optionalDdl("ALTER TABLE payments ADD COLUMN payment_link VARCHAR(1000) NULL AFTER stripe_checkout_session_id");
+            }
+            if (!$this->columnExists('payments', 'stripe_fee_passthrough')) {
+                $this->optionalDdl("ALTER TABLE payments ADD COLUMN stripe_fee_passthrough TINYINT(1) NULL AFTER payment_link");
+            }
         }
 
         $this->db->query(

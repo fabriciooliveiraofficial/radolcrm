@@ -107,7 +107,7 @@ function handleStripeWebhookEvent(Database $db, StripeService $stripe, array $ev
     $object = is_array($event['data']['object'] ?? null) ? $event['data']['object'] : [];
 
     return match ($eventType) {
-        'checkout.session.completed' => handleCheckoutSessionCompleted($db, $object),
+        'checkout.session.completed' => handleCheckoutSessionCompleted($db, $stripe, $object),
         'invoice.paid' => handleInvoicePaid($db, $stripe, $object),
         'invoice.payment_failed' => handleInvoicePaymentFailed($db, $object),
         'charge.refunded' => handleChargeRefunded($db, $object),
@@ -116,8 +116,12 @@ function handleStripeWebhookEvent(Database $db, StripeService $stripe, array $ev
     };
 }
 
-function handleCheckoutSessionCompleted(Database $db, array $session): bool
+function handleCheckoutSessionCompleted(Database $db, StripeService $stripe, array $session): bool
 {
+    if (($session['mode'] ?? '') === 'payment') {
+        return handleOneOffCheckoutCompleted($db, $stripe, $session);
+    }
+
     $crmSubId = (int) ($session['client_reference_id'] ?? $session['metadata']['crm_subscription_id'] ?? 0);
     $stripeSubId = trim((string) ($session['subscription'] ?? ''));
     $stripeCustomerId = trim((string) ($session['customer'] ?? ''));
@@ -177,6 +181,235 @@ function handleCheckoutSessionCompleted(Database $db, array $session): bool
     });
 
     return true;
+}
+
+function handleOneOffCheckoutCompleted(Database $db, StripeService $stripe, array $session): bool
+{
+    $sessionId = trim((string) ($session['id'] ?? ''));
+    $crmPaymentId = (int) ($session['metadata']['crm_payment_id'] ?? 0);
+
+    if ($crmPaymentId <= 0) {
+        $clientRef = trim((string) ($session['client_reference_id'] ?? ''));
+        if (preg_match('/^pay_(\d+)$/', $clientRef, $m)) {
+            $crmPaymentId = (int) $m[1];
+        }
+    }
+
+    if ($crmPaymentId <= 0 && $sessionId !== '') {
+        $crmPaymentId = (int) $db->value(
+            'SELECT id FROM payments WHERE stripe_checkout_session_id = ?',
+            [$sessionId]
+        );
+    }
+
+    if ($crmPaymentId <= 0) {
+        return false;
+    }
+
+    $payment = $db->fetch(
+        'SELECT id, client_id, status, amount, currency, notes FROM payments WHERE id = ?',
+        [$crmPaymentId]
+    );
+    if (!$payment) {
+        return false;
+    }
+
+    if (($payment['status'] ?? '') === 'paid') {
+        return true;
+    }
+
+    $today = date('Y-m-d');
+    $currency = strtoupper(trim((string) ($session['currency'] ?? $payment['currency'] ?? 'BRL')));
+    if (!in_array($currency, ['BRL', 'USD'], true)) {
+        $currency = strtoupper((string) ($payment['currency'] ?? 'BRL')) === 'USD' ? 'USD' : 'BRL';
+    }
+
+    $amountTotalCents = (int) ($session['amount_total'] ?? 0);
+    $amount = $amountTotalCents > 0 ? round($amountTotalCents / 100, 2) : (float) ($payment['amount'] ?? 0);
+
+    if ($currency === 'USD') {
+        $rates = new ExchangeRateService($db);
+        $quote = $rates->forDate($today, false, 'USD', 'BRL');
+        $exchangeRate = (float) ($quote['usd_to_brl'] ?? $quote['bid'] ?? 1.0);
+        if ($exchangeRate <= 0) {
+            $exchangeRate = 1.0;
+        }
+        $exchangeRateSource = mb_substr((string) ($quote['source'] ?? 'Frankfurter'), 0, 80);
+        $amountBrl = round($amount * $exchangeRate, 2);
+    } else {
+        $exchangeRate = 1.0;
+        $exchangeRateSource = 'BRL';
+        $amountBrl = round($amount, 2);
+    }
+
+    $paymentIntentId = trim((string) ($session['payment_intent'] ?? ''));
+    $stripeCustomerId = trim((string) ($session['customer'] ?? ''));
+    $chargeId = '';
+    $feeAmount = 0.0;
+    $feeBrl = 0.0;
+
+    if ($paymentIntentId !== '') {
+        try {
+            $piFee = fetchOneOffPaymentIntentFee($stripe, $paymentIntentId);
+            if ($piFee !== null) {
+                $chargeId = (string) ($piFee['charge_id'] ?? '');
+                $btCurrency = strtoupper((string) ($piFee['currency'] ?? 'BRL'));
+                $btFee = (float) ($piFee['fee_amount'] ?? 0.0);
+                if ($btCurrency === 'BRL') {
+                    $feeBrl = $btFee;
+                    $feeAmount = ($currency === 'USD' && $exchangeRate > 0)
+                        ? round($feeBrl / $exchangeRate, 2)
+                        : $feeBrl;
+                } else {
+                    $feeAmount = $btFee;
+                    $feeBrl = $btCurrency === 'USD'
+                        ? round($feeAmount * $exchangeRate, 2)
+                        : $feeAmount;
+                }
+            }
+        } catch (Throwable $exception) {
+            error_log('[Nexo Stripe webhook] Falha ao consultar taxa do payment_intent ' . $paymentIntentId . ': ' . $exception->getMessage());
+        }
+    }
+
+    $netBrl = round(max(0.0, $amountBrl - $feeBrl), 2);
+    $noteLine = '[Pagamento único confirmado automaticamente via webhook Stripe em ' . date('d/m/Y H:i') . ']';
+    $existingNotes = trim((string) ($payment['notes'] ?? ''));
+    $updatedNotes = $existingNotes !== '' ? ($existingNotes . "\n" . $noteLine) : $noteLine;
+
+    $db->transaction(static function (Database $db) use (
+        $crmPaymentId,
+        $payment,
+        $today,
+        $amount,
+        $exchangeRate,
+        $exchangeRateSource,
+        $amountBrl,
+        $feeAmount,
+        $feeBrl,
+        $netBrl,
+        $paymentIntentId,
+        $chargeId,
+        $sessionId,
+        $stripeCustomerId,
+        $updatedNotes
+    ): void {
+        $db->query(
+            "UPDATE payments
+             SET status = 'paid',
+                 payment_date = ?,
+                 settlement_date = ?,
+                 payment_method = COALESCE(NULLIF(payment_method, ''), 'Stripe'),
+                 stripe_payment_intent_id = COALESCE(NULLIF(?, ''), stripe_payment_intent_id),
+                 stripe_charge_id = COALESCE(NULLIF(?, ''), stripe_charge_id),
+                 stripe_checkout_session_id = COALESCE(NULLIF(?, ''), stripe_checkout_session_id),
+                 amount = ?,
+                 exchange_rate = ?,
+                 exchange_rate_source = ?,
+                 amount_brl = ?,
+                 fee_amount = ?,
+                 fee_brl = ?,
+                 net_brl = ?,
+                 notes = ?
+             WHERE id = ?",
+            [
+                $today,
+                $today,
+                $paymentIntentId,
+                $chargeId,
+                $sessionId,
+                $amount,
+                $exchangeRate,
+                $exchangeRateSource,
+                $amountBrl,
+                $feeAmount,
+                $feeBrl,
+                $netBrl,
+                $updatedNotes,
+                $crmPaymentId,
+            ]
+        );
+
+        if ($stripeCustomerId !== '') {
+            $db->query(
+                "UPDATE clients
+                 SET stripe_customer_id = ?
+                 WHERE id = ? AND (stripe_customer_id IS NULL OR stripe_customer_id = '')",
+                [$stripeCustomerId, (int) $payment['client_id']]
+            );
+        }
+    });
+
+    return true;
+}
+
+function fetchOneOffPaymentIntentFee(StripeService $stripe, string $paymentIntentId): ?array
+{
+    $paymentIntentId = trim($paymentIntentId);
+    if ($paymentIntentId === '' || !function_exists('curl_init')) {
+        return null;
+    }
+
+    $settings = $stripe->getSettings(false);
+    $secretKey = trim((string) ($settings['stripe_secret_key'] ?? ''));
+    if ($secretKey === '') {
+        return null;
+    }
+
+    $url = 'https://api.stripe.com/v1/payment_intents/' . rawurlencode($paymentIntentId)
+        . '?expand[]=latest_charge.balance_transaction';
+
+    $curl = curl_init($url);
+    curl_setopt_array($curl, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_HTTPHEADER => [
+            'Authorization: Bearer ' . $secretKey,
+            'Stripe-Version: 2024-06-20',
+            'Accept: application/json',
+        ],
+        CURLOPT_CONNECTTIMEOUT => 10,
+        CURLOPT_TIMEOUT => 30,
+    ]);
+
+    $body = curl_exec($curl);
+    $status = (int) curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    curl_close($curl);
+
+    if ($body === false || $status < 200 || $status >= 300) {
+        return null;
+    }
+
+    $pi = json_decode((string) $body, true);
+    if (!is_array($pi)) {
+        return null;
+    }
+
+    $latestCharge = $pi['latest_charge'] ?? null;
+    if (is_string($latestCharge) && $latestCharge !== '') {
+        return $stripe->fetchChargeFee($latestCharge);
+    }
+
+    if (!is_array($latestCharge)) {
+        return null;
+    }
+
+    $chargeId = trim((string) ($latestCharge['id'] ?? ''));
+    $bt = $latestCharge['balance_transaction'] ?? null;
+    if (is_array($bt)) {
+        $feeCents = (int) ($bt['fee'] ?? 0);
+        return [
+            'charge_id' => $chargeId,
+            'fee_cents' => $feeCents,
+            'fee_amount' => round($feeCents / 100, 2),
+            'currency' => strtoupper((string) ($bt['currency'] ?? 'BRL')),
+        ];
+    }
+
+    if ($chargeId !== '') {
+        return $stripe->fetchChargeFee($chargeId);
+    }
+
+    return null;
 }
 
 function handleInvoicePaid(Database $db, StripeService $stripe, array $invoice): bool

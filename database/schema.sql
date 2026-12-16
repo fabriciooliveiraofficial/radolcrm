@@ -212,6 +212,10 @@ CREATE TABLE IF NOT EXISTS payments (
     stripe_invoice_id VARCHAR(80) NULL,
     stripe_payment_intent_id VARCHAR(80) NULL,
     stripe_charge_id VARCHAR(80) NULL,
+    portal_token VARCHAR(64) NULL,
+    stripe_checkout_session_id VARCHAR(120) NULL,
+    payment_link VARCHAR(1000) NULL,
+    stripe_fee_passthrough TINYINT(1) NULL,
     notes TEXT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -226,7 +230,8 @@ CREATE TABLE IF NOT EXISTS payments (
     INDEX idx_payments_subscription (subscription_id),
     INDEX idx_payments_bu (business_unit_id),
     INDEX idx_payments_category (category_id),
-    UNIQUE INDEX uq_payments_stripe_invoice (stripe_invoice_id)
+    UNIQUE INDEX uq_payments_stripe_invoice (stripe_invoice_id),
+    UNIQUE KEY uq_payments_portal_token (portal_token)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS subscription_events (

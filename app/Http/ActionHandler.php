@@ -75,6 +75,7 @@ final class ActionHandler
                 'save_stripe_settings' => $this->saveStripeSettings(),
                 'test_stripe_connection' => $this->testStripeConnection(),
                 'create_stripe_checkout' => $this->createStripeCheckout(),
+                'create_stripe_oneoff_payment' => $this->createStripeOneOffPayment(),
                 'create_stripe_portal' => $this->createStripePortal(),
                 'sync_stripe_subscription' => $this->syncStripeSubscription(),
                 'regenerate_portal_token' => $this->regeneratePortalToken(),
@@ -1630,6 +1631,89 @@ final class ActionHandler
         ]);
         Flash::add('success', 'Checkout Stripe gerado e salvo. Portal do Cliente: ' . $portalUrl);
         return $this->returnUrl('?page=subscriptions');
+    }
+
+    private function createStripeOneOffPayment(): string
+    {
+        $clientId = (int) ($_POST['client_id'] ?? 0);
+        if ($clientId < 1 || !$this->db->value('SELECT id FROM clients WHERE id=? AND deleted_at IS NULL', [$clientId])) {
+            throw new RuntimeException('Selecione um cliente válido.');
+        }
+
+        $businessUnitId = $this->businessUnitId() ?: ((int) $this->db->value('SELECT business_unit_id FROM clients WHERE id=?', [$clientId]) ?: null);
+        $categoryId = $this->categoryId();
+        $description = mb_substr($this->required('description', 'Informe o nome do produto ou serviço.'), 0, 190);
+        $currency = $this->choice('currency', ['BRL', 'USD']);
+        $amount = normalize_decimal($_POST['amount'] ?? 0);
+        if ($amount <= 0) {
+            throw new RuntimeException('Informe um valor válido maior que zero.');
+        }
+
+        $rawPassthrough = trim((string) ($_POST['stripe_fee_passthrough'] ?? ''));
+        if (!in_array($rawPassthrough, ['', '1', '0'], true)) {
+            throw new RuntimeException('Opção de repasse da taxa Stripe inválida.');
+        }
+        $stripeFeePassthrough = match ($rawPassthrough) {
+            '1' => 1,
+            '0' => 0,
+            default => null,
+        };
+
+        $portalToken = bin2hex(random_bytes(32));
+        $today = date('Y-m-d');
+        if ($currency === 'USD') {
+            $quote = $this->rates->forDate($today, false, $currency);
+            $rate = (float) ($quote['bid'] ?? 1.0);
+            if ($rate <= 0) {
+                $rate = 1.0;
+            }
+            $rateSource = mb_substr((string) ($quote['source'] ?? 'Frankfurter'), 0, 80);
+            $amountBrl = round($amount * $rate, 2);
+        } else {
+            $rate = 1.0;
+            $rateSource = 'BRL';
+            $amountBrl = round($amount, 2);
+        }
+
+        $paymentId = $this->db->insert(
+            "INSERT INTO payments (
+                business_unit_id, client_id, category_id, description,
+                amount, base_amount, currency, exchange_rate, exchange_rate_source,
+                amount_brl, fee_amount, fee_brl, net_brl,
+                status, due_date, payment_method, portal_token, stripe_fee_passthrough
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 'pending', ?, 'Stripe', ?, ?)",
+            [
+                $businessUnitId,
+                $clientId,
+                $categoryId,
+                $description,
+                $amount,
+                $amount,
+                $currency,
+                $rate,
+                $rateSource,
+                $amountBrl,
+                $amountBrl,
+                $today,
+                $portalToken,
+                $stripeFeePassthrough,
+            ]
+        );
+
+        $appUrl = $this->resolveAppUrl();
+        $portalUrl = $appUrl . '/portal.php?pt=' . urlencode($portalToken);
+        $result = (new StripeService($this->db))->createOneOffCheckout($paymentId, $appUrl, $portalUrl);
+
+        audit($this->db, 'stripe_oneoff_checkout', 'payment', $paymentId, [
+            'session_id' => $result['id'] ?? '',
+            'customer_id' => $result['customer_id'] ?? '',
+            'fee_amount' => $result['fee']['fee_amount'] ?? 0,
+            'gross_amount' => $result['fee']['gross_amount'] ?? $amount,
+            'portal_url' => $portalUrl,
+        ]);
+
+        Flash::add('success', 'Cobrança única Stripe criada! Portal do Cliente: ' . $portalUrl);
+        return $this->returnUrl('?page=payments');
     }
 
     private function regeneratePortalToken(): string

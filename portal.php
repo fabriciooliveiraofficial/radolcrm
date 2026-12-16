@@ -13,7 +13,10 @@ header('Cache-Control: no-store, no-cache, must-revalidate');
 header('Referrer-Policy: no-referrer');
 header('X-Content-Type-Options: nosniff');
 
-$token = trim((string) ($_POST['token'] ?? $_GET['token'] ?? ''));
+$ptToken = trim((string) ($_POST['pt'] ?? $_GET['pt'] ?? ''));
+$subToken = trim((string) ($_POST['token'] ?? $_GET['token'] ?? ''));
+$isOneOff = $ptToken !== '';
+$token = $isOneOff ? $ptToken : $subToken;
 
 $renderNotFound = static function (): never {
     http_response_code(404);
@@ -78,22 +81,40 @@ if (!preg_match('/^[a-f0-9]{64}$/', $token)) {
     $renderNotFound();
 }
 
-$sub = $db->fetch(
-    'SELECT s.id, s.client_id, s.product_id, s.quantity, s.currency, s.unit_price, s.discount,
-            s.stripe_fee_passthrough, s.status, s.start_date, s.next_billing_date, s.canceled_at,
-            s.stripe_subscription_id, s.stripe_checkout_session_id, s.portal_token,
-            c.name AS client_name, c.company AS client_company, c.stripe_customer_id,
-            p.name AS product_name, p.billing_cycle
-     FROM subscriptions s
-     INNER JOIN clients c ON c.id = s.client_id
-     INNER JOIN products p ON p.id = s.product_id
-     WHERE s.portal_token = ? AND c.deleted_at IS NULL
-     LIMIT 1',
-    [$token]
-);
+$sub = null;
+$oneOffPayment = null;
 
-if (!$sub) {
-    $renderNotFound();
+if ($isOneOff) {
+    $oneOffPayment = $db->fetch(
+        'SELECT p.id, p.client_id, p.description, p.base_amount, p.amount, p.currency,
+                p.stripe_fee_passthrough, p.status, p.due_date, p.payment_date, p.payment_method, p.portal_token,
+                c.name AS client_name, c.company AS client_company
+         FROM payments p
+         INNER JOIN clients c ON c.id = p.client_id
+         WHERE p.portal_token = ? AND c.deleted_at IS NULL
+         LIMIT 1',
+        [$token]
+    );
+    if (!$oneOffPayment) {
+        $renderNotFound();
+    }
+} else {
+    $sub = $db->fetch(
+        'SELECT s.id, s.client_id, s.product_id, s.quantity, s.currency, s.unit_price, s.discount,
+                s.stripe_fee_passthrough, s.status, s.start_date, s.next_billing_date, s.canceled_at,
+                s.stripe_subscription_id, s.stripe_checkout_session_id, s.portal_token,
+                c.name AS client_name, c.company AS client_company, c.stripe_customer_id,
+                p.name AS product_name, p.billing_cycle
+         FROM subscriptions s
+         INNER JOIN clients c ON c.id = s.client_id
+         INNER JOIN products p ON p.id = s.product_id
+         WHERE s.portal_token = ? AND c.deleted_at IS NULL
+         LIMIT 1',
+        [$token]
+    );
+    if (!$sub) {
+        $renderNotFound();
+    }
 }
 
 $stripeService = new StripeService($db);
@@ -105,7 +126,7 @@ if ($appUrl === '') {
     $basePath = rtrim(str_replace('\\', '/', dirname((string) ($_SERVER['SCRIPT_NAME'] ?? '/portal.php'))), '/');
     $appUrl = $scheme . '://' . $host . ($basePath !== '' && $basePath !== '.' ? $basePath : '');
 }
-$portalUrl = $appUrl . '/portal.php?token=' . urlencode($token);
+$portalUrl = $appUrl . '/portal.php?' . ($isOneOff ? 'pt=' : 'token=') . urlencode($token);
 
 $portalError = null;
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
@@ -116,13 +137,22 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     } else {
         $action = trim((string) ($_POST['action'] ?? ''));
         try {
-            if ($action === 'start_checkout') {
+            if ($isOneOff && $action === 'start_oneoff_checkout') {
+                if ((string) ($oneOffPayment['status'] ?? '') !== 'pending') {
+                    throw new RuntimeException('Esta cobrança não está mais pendente de pagamento.');
+                }
+                $session = $stripeService->createOneOffCheckout((int) $oneOffPayment['id'], $appUrl, $portalUrl);
+                if (empty($session['url'])) {
+                    throw new RuntimeException('Não foi possível iniciar o checkout no momento.');
+                }
+                redirect((string) $session['url']);
+            } elseif (!$isOneOff && $action === 'start_checkout') {
                 $session = $stripeService->createSubscriptionCheckout((int) $sub['id'], $appUrl, $portalUrl);
                 if (empty($session['url'])) {
                     throw new RuntimeException('Não foi possível iniciar o checkout no momento.');
                 }
                 redirect((string) $session['url']);
-            } elseif ($action === 'open_billing_portal') {
+            } elseif (!$isOneOff && $action === 'open_billing_portal') {
                 if (empty($sub['stripe_customer_id'])) {
                     throw new RuntimeException('Portal de faturamento ainda não disponível para esta assinatura.');
                 }
@@ -143,26 +173,43 @@ if ($companyName === '') {
     $companyName = (string) ($GLOBALS['config']['app']['name'] ?? 'Portal de Pagamento');
 }
 
-$clientDisplayName = trim((string) ($sub['client_company'] ?? '')) !== ''
-    ? trim((string) $sub['client_company']) . ' (' . trim((string) $sub['client_name']) . ')'
-    : trim((string) $sub['client_name']);
+$record = $isOneOff ? $oneOffPayment : $sub;
+$clientDisplayName = trim((string) ($record['client_company'] ?? '')) !== ''
+    ? trim((string) ($record['client_company'] ?? '')) . ' (' . trim((string) ($record['client_name'] ?? '')) . ')'
+    : trim((string) ($record['client_name'] ?? ''));
 
-$quantity = max(1, (int) ($sub['quantity'] ?? 1));
-$currency = strtoupper((string) ($sub['currency'] ?? 'BRL')) === 'USD' ? 'USD' : 'BRL';
-$unitPrice = (float) ($sub['unit_price'] ?? 0);
-$discount = max(0.0, (float) ($sub['discount'] ?? 0));
-$netAmount = max(0.0, ($unitPrice * $quantity) - $discount);
-$override = $sub['stripe_fee_passthrough'] === null ? null : ((int) $sub['stripe_fee_passthrough'] === 1);
-$feeCalc = $stripeService->calculateFeePassthrough($netAmount, $currency, $override);
+$currency = strtoupper((string) ($record['currency'] ?? 'BRL')) === 'USD' ? 'USD' : 'BRL';
+if ($isOneOff) {
+    $netAmount = max(0.0, (float) ($oneOffPayment['base_amount'] ?? $oneOffPayment['amount'] ?? 0));
+    $override = $oneOffPayment['stripe_fee_passthrough'] === null ? null : ((int) $oneOffPayment['stripe_fee_passthrough'] === 1);
+    $feeCalc = $stripeService->calculateFeePassthrough($netAmount, $currency, $override);
+    $payments = [];
+    $status = (string) ($oneOffPayment['status'] ?? 'pending');
+    $canCheckout = $status === 'pending' && $netAmount > 0;
+    $hasBillingPortal = false;
+    $productTitle = trim((string) ($oneOffPayment['description'] ?? '')) ?: 'Cobrança Única';
+} else {
+    $quantity = max(1, (int) ($sub['quantity'] ?? 1));
+    $unitPrice = (float) ($sub['unit_price'] ?? 0);
+    $discount = max(0.0, (float) ($sub['discount'] ?? 0));
+    $netAmount = max(0.0, ($unitPrice * $quantity) - $discount);
+    $override = $sub['stripe_fee_passthrough'] === null ? null : ((int) $sub['stripe_fee_passthrough'] === 1);
+    $feeCalc = $stripeService->calculateFeePassthrough($netAmount, $currency, $override);
 
-$payments = $db->fetchAll(
-    'SELECT id, amount, currency, status, payment_date, due_date, payment_method
-     FROM payments
-     WHERE subscription_id = ?
-     ORDER BY COALESCE(payment_date, due_date, DATE(created_at)) DESC, id DESC
-     LIMIT 5',
-    [(int) $sub['id']]
-);
+    $payments = $db->fetchAll(
+        'SELECT id, amount, currency, status, payment_date, due_date, payment_method
+         FROM payments
+         WHERE subscription_id = ?
+         ORDER BY COALESCE(payment_date, due_date, DATE(created_at)) DESC, id DESC
+         LIMIT 5',
+        [(int) $sub['id']]
+    );
+
+    $status = (string) ($sub['status'] ?? 'active');
+    $canCheckout = $status !== 'canceled' && $netAmount > 0;
+    $hasBillingPortal = !empty($sub['stripe_customer_id']);
+    $productTitle = (string) ($sub['product_name'] ?? 'Assinatura') . ($quantity > 1 ? ' (x' . $quantity . ')' : '');
+}
 
 $stripeBanner = match ((string) ($_GET['stripe'] ?? '')) {
     'success' => [
@@ -177,11 +224,6 @@ $stripeBanner = match ((string) ($_GET['stripe'] ?? '')) {
     ],
     default => null,
 };
-
-$status = (string) ($sub['status'] ?? 'active');
-$canCheckout = $status !== 'canceled' && $netAmount > 0;
-$hasBillingPortal = !empty($sub['stripe_customer_id']);
-$productTitle = (string) ($sub['product_name'] ?? 'Assinatura') . ($quantity > 1 ? ' (x' . $quantity . ')' : '');
 ?><!doctype html>
 <html lang="pt-BR">
 <head>
@@ -375,7 +417,7 @@ $productTitle = (string) ($sub['product_name'] ?? 'Assinatura') . ($quantity > 1
                 <div class="brand-mark" aria-hidden="true"><?= h(mb_strtoupper(mb_substr($companyName, 0, 1))) ?></div>
                 <div>
                     <div class="brand-title"><?= h($companyName) ?></div>
-                    <div class="brand-sub">Portal de Pagamento da Assinatura</div>
+                    <div class="brand-sub"><?= $isOneOff ? 'Portal de Pagamento' : 'Portal de Pagamento da Assinatura' ?></div>
                 </div>
             </div>
             <span class="badge <?= h(status_class($status)) ?>"><?= h(status_label($status)) ?></span>
@@ -400,23 +442,38 @@ $productTitle = (string) ($sub['product_name'] ?? 'Assinatura') . ($quantity > 1
             <p class="card-sub">Cliente: <?= h($clientDisplayName) ?></p>
 
             <div class="meta-grid">
-                <div class="meta-box">
-                    <div class="meta-label">Ciclo</div>
-                    <div class="meta-value"><?= h(cycle_label((string) ($sub['billing_cycle'] ?? 'monthly'))) ?></div>
-                </div>
-                <div class="meta-box">
-                    <div class="meta-label">Moeda</div>
-                    <div class="meta-value"><?= h($currency) ?></div>
-                </div>
-                <div class="meta-box">
-                    <div class="meta-label">Próxima Cobrança</div>
-                    <div class="meta-value"><?= h(date_br($sub['next_billing_date'] ?? null)) ?></div>
-                </div>
+                <?php if ($isOneOff): ?>
+                    <div class="meta-box">
+                        <div class="meta-label">Tipo</div>
+                        <div class="meta-value">Pagamento Único</div>
+                    </div>
+                    <div class="meta-box">
+                        <div class="meta-label">Moeda</div>
+                        <div class="meta-value"><?= h($currency) ?></div>
+                    </div>
+                    <div class="meta-box">
+                        <div class="meta-label"><?= $status === 'paid' && !empty($oneOffPayment['payment_date']) ? 'Pago em' : 'Vencimento' ?></div>
+                        <div class="meta-value"><?= h(date_br($status === 'paid' && !empty($oneOffPayment['payment_date']) ? $oneOffPayment['payment_date'] : ($oneOffPayment['due_date'] ?? null))) ?></div>
+                    </div>
+                <?php else: ?>
+                    <div class="meta-box">
+                        <div class="meta-label">Ciclo</div>
+                        <div class="meta-value"><?= h(cycle_label((string) ($sub['billing_cycle'] ?? 'monthly'))) ?></div>
+                    </div>
+                    <div class="meta-box">
+                        <div class="meta-label">Moeda</div>
+                        <div class="meta-value"><?= h($currency) ?></div>
+                    </div>
+                    <div class="meta-box">
+                        <div class="meta-label">Próxima Cobrança</div>
+                        <div class="meta-value"><?= h(date_br($sub['next_billing_date'] ?? null)) ?></div>
+                    </div>
+                <?php endif; ?>
             </div>
 
             <div class="breakdown">
                 <div class="breakdown-row">
-                    <span>Valor do plano</span>
+                    <span><?= $isOneOff ? 'Valor do produto / serviço' : 'Valor do plano' ?></span>
                     <span><?= h(money($feeCalc['net_amount'], $currency)) ?></span>
                 </div>
                 <?php if ($feeCalc['enabled'] && $feeCalc['fee_amount'] > 0): ?>
@@ -435,11 +492,17 @@ $productTitle = (string) ($sub['product_name'] ?? 'Assinatura') . ($quantity > 1
                 <?php if ($canCheckout): ?>
                     <form method="post" action="portal.php">
                         <?= csrf_field() ?>
-                        <input type="hidden" name="token" value="<?= h($token) ?>">
-                        <input type="hidden" name="action" value="start_checkout">
-                        <button type="submit" class="btn btn-primary">
-                            <?= empty($sub['stripe_subscription_id']) ? 'Assinar/Pagar' : 'Gerar Novo Checkout Stripe' ?>
-                        </button>
+                        <?php if ($isOneOff): ?>
+                            <input type="hidden" name="pt" value="<?= h($token) ?>">
+                            <input type="hidden" name="action" value="start_oneoff_checkout">
+                            <button type="submit" class="btn btn-primary">Pagar Agora</button>
+                        <?php else: ?>
+                            <input type="hidden" name="token" value="<?= h($token) ?>">
+                            <input type="hidden" name="action" value="start_checkout">
+                            <button type="submit" class="btn btn-primary">
+                                <?= empty($sub['stripe_subscription_id']) ? 'Assinar/Pagar' : 'Gerar Novo Checkout Stripe' ?>
+                            </button>
+                        <?php endif; ?>
                     </form>
                 <?php endif; ?>
 
@@ -454,6 +517,7 @@ $productTitle = (string) ($sub['product_name'] ?? 'Assinatura') . ($quantity > 1
             </div>
         </section>
 
+        <?php if (!$isOneOff): ?>
         <section class="card">
             <h2 class="section-heading">Últimos Pagamentos</h2>
             <?php if ($payments): ?>
@@ -482,6 +546,7 @@ $productTitle = (string) ($sub['product_name'] ?? 'Assinatura') . ($quantity > 1
                 <p class="empty">Nenhum pagamento registrado para esta assinatura até o momento.</p>
             <?php endif; ?>
         </section>
+        <?php endif; ?>
 
         <footer class="footer">
             Ambiente seguro · Pagamentos processados via Stripe
