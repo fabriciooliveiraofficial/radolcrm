@@ -8,7 +8,7 @@ use App\Core\Database;
 
 final class MigrationService
 {
-    private const VERSION = 27;
+    private const VERSION = 28;
 
     public function __construct(private readonly Database $db)
     {
@@ -1451,6 +1451,30 @@ final class MigrationService
                  SET created_at = DATE_SUB(created_at, INTERVAL 1 MINUTE)
                  WHERE status = 'paid'
                    AND notes LIKE '%[Estornado — histórico preservado]%'"
+            );
+        }
+
+        if ($version < 28) {
+            $this->db->query(
+                "UPDATE clients
+                 SET stripe_customer_id = NULL
+                 WHERE stripe_customer_id IN ('cus_Vp0VKfyAMtoYoJ', 'cus_Vp07sIdTmytMen', 'cus_VozPxG9247qCdD')"
+            );
+            $this->db->query(
+                "UPDATE subscriptions
+                 SET stripe_subscription_id = NULL,
+                     stripe_checkout_session_id = NULL,
+                     payment_link = CASE WHEN payment_link LIKE '%cs_test_%' THEN NULL ELSE payment_link END
+                 WHERE stripe_subscription_id = 'sub_1UnM7fRQEalHepXqgmdDKHFy'
+                    OR stripe_checkout_session_id LIKE 'cs_test_%'
+                    OR payment_link LIKE '%cs_test_%'"
+            );
+            $this->db->query(
+                "UPDATE payments
+                 SET stripe_checkout_session_id = NULL,
+                     payment_link = CASE WHEN payment_link LIKE '%cs_test_%' THEN NULL ELSE payment_link END
+                 WHERE stripe_checkout_session_id LIKE 'cs_test_%'
+                    OR payment_link LIKE '%cs_test_%'"
             );
         }
 
