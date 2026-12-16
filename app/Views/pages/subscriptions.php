@@ -473,21 +473,12 @@ if ($historyId > 0) {
         <div class="row-actions">
             <a href="?page=subscriptions&history=<?= (int) $item['id'] ?>" title="Histórico">Histórico</a>
             <?php if ($portalUrl !== ''): ?>
-                <a href="<?= h($portalUrl) ?>" target="_blank" rel="noopener noreferrer" title="Abrir Portal de Pagamento do Cliente">🔗 Portão</a>
-                <button type="button" class="text-button" data-copy-portal-url="<?= h($portalUrl) ?>" title="Copiar link do portal do cliente">📋 Copiar Portão</button>
-            <?php endif; ?>
-            <?php if ($paymentLink !== ''): ?>
-                <a href="<?= h($paymentLink) ?>" target="_blank" rel="noopener noreferrer" title="Abrir link de checkout/pagamento">Abrir Checkout</a>
+                <button type="button" class="text-button" data-copy-portal-url="<?= h($portalUrl) ?>" title="Copiar URL do Portal de Pagamento (Cartão)" aria-label="Copiar URL do Portal de Pagamento" style="display:inline-flex;align-items:center;gap:4px;">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+                </button>
             <?php endif; ?>
             <?php if ($auth->canWrite()): ?>
                 <a class="row-badge-action" href="?page=subscriptions&badges=<?= (int) $item['id'] ?>" title="Vincular badges"><?= service_badge_icon('sparkles') ?><span>Badges</span></a>
-                <form method="post" style="display:inline;margin:0;">
-                    <?= csrf_field() ?>
-                    <input type="hidden" name="action" value="create_stripe_checkout">
-                    <input type="hidden" name="id" value="<?= (int) $item['id'] ?>">
-                    <input type="hidden" name="_return" value="<?= h($_SERVER['REQUEST_URI']) ?>">
-                    <button type="submit" class="text-button" title="Gerar link de checkout recorrente no Stripe">Gerar Checkout Stripe</button>
-                </form>
                 <?php if ($stripeSubId !== ''): ?>
                     <form method="post" style="display:inline;margin:0;">
                         <?= csrf_field() ?>
@@ -750,7 +741,7 @@ if ($historyId > 0) {
                 $editPortalUrl = $editPortalToken !== '' ? app_url('portal.php?token=' . urlencode($editPortalToken)) : '';
                 ?>
                 <div class="span-2" style="background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.09); border-radius: 8px; padding: 0.75rem 1rem;">
-                    <span style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.45rem;">Link do Portão do Cliente</span>
+                    <span style="display: block; font-size: 0.85rem; font-weight: 600; margin-bottom: 0.45rem;">Link do Portal do Cliente</span>
                     <?php if ($editPortalUrl !== ''): ?>
                         <div style="display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center;">
                             <input id="edit-portal-url" type="text" readonly value="<?= h($editPortalUrl) ?>" onclick="this.select()" style="flex: 1 1 260px; min-width: 0;">
@@ -886,12 +877,12 @@ if ($historyId > 0) {
         }
         if (!url) return;
         const ok = await copyText(url);
-        const prev = btn.dataset.originalLabel || btn.textContent;
-        if (!btn.dataset.originalLabel) btn.dataset.originalLabel = prev;
-        btn.textContent = ok ? '✓ Copiado!' : 'Erro ao copiar';
+        if (!btn.dataset.originalHtml) btn.dataset.originalHtml = btn.innerHTML;
+        const isIconOnly = btn.hasAttribute('data-copy-portal-url');
+        btn.textContent = ok ? (isIconOnly ? '✓' : '✓ Copiado!') : 'Erro';
         clearTimeout(btn._copyTimer);
         btn._copyTimer = setTimeout(() => {
-            btn.textContent = btn.dataset.originalLabel;
+            btn.innerHTML = btn.dataset.originalHtml;
         }, 2000);
     });
 })();
