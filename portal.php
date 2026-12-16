@@ -178,6 +178,10 @@ $clientDisplayName = trim((string) ($record['client_company'] ?? '')) !== ''
     ? trim((string) ($record['client_company'] ?? '')) . ' (' . trim((string) ($record['client_name'] ?? '')) . ')'
     : trim((string) ($record['client_name'] ?? ''));
 
+$todayDate = date('Y-m-d');
+$isOverdue = false;
+$subDueDate = '';
+$projectedNextBilling = null;
 $currency = strtoupper((string) ($record['currency'] ?? 'BRL')) === 'USD' ? 'USD' : 'BRL';
 if ($isOneOff) {
     $netAmount = max(0.0, (float) ($oneOffPayment['base_amount'] ?? $oneOffPayment['amount'] ?? 0));
@@ -206,6 +210,25 @@ if ($isOneOff) {
     );
 
     $status = (string) ($sub['status'] ?? 'active');
+    $subDueDate = trim((string) ($sub['next_billing_date'] ?? ''));
+    $isOverdue = $status !== 'canceled' && $subDueDate !== '' && $subDueDate < $todayDate;
+    if ($isOverdue) {
+        $cycleMonths = match ((string) ($sub['billing_cycle'] ?? 'monthly')) {
+            'quarterly' => 3,
+            'semiannual' => 6,
+            'annual' => 12,
+            default => 1,
+        };
+        $anchorDt = new DateTimeImmutable($todayDate);
+        $anchorDay = (int) $anchorDt->format('d');
+        $targetMonth = $anchorDt->modify('first day of this month')->modify('+' . $cycleMonths . ' months');
+        $lastDay = (int) $targetMonth->format('t');
+        $projectedNextBilling = $targetMonth->setDate(
+            (int) $targetMonth->format('Y'),
+            (int) $targetMonth->format('m'),
+            min($anchorDay, $lastDay)
+        )->format('Y-m-d');
+    }
     $canCheckout = empty($sub['stripe_subscription_id']) && $status !== 'canceled' && $netAmount > 0;
     $hasBillingPortal = !empty($sub['stripe_customer_id']);
     $productTitle = (string) ($sub['product_name'] ?? 'Assinatura') . ($quantity > 1 ? ' (x' . $quantity . ')' : '');
@@ -420,13 +443,22 @@ $stripeBanner = match ((string) ($_GET['stripe'] ?? '')) {
                     <div class="brand-sub"><?= $isOneOff ? 'Portal de Pagamento' : 'Portal de Pagamento da Assinatura' ?></div>
                 </div>
             </div>
-            <span class="badge <?= h(status_class($status)) ?>"><?= h(status_label($status)) ?></span>
+            <?php if (!$isOneOff && $isOverdue): ?>
+                <span class="badge danger">Vencida</span>
+            <?php else: ?>
+                <span class="badge <?= h(status_class($status)) ?>"><?= h(status_label($status)) ?></span>
+            <?php endif; ?>
         </header>
 
         <?php if ($stripeBanner): ?>
             <div class="banner <?= h($stripeBanner['type']) ?>" role="status">
                 <strong><?= h($stripeBanner['title']) ?></strong>
                 <?= h($stripeBanner['message']) ?>
+            </div>
+        <?php elseif (!$isOneOff && $isOverdue): ?>
+            <div class="banner warning" role="status">
+                <strong>Assinatura vencida em <?= h(date_br($subDueDate)) ?></strong>
+                Realizando o pagamento hoje (<b><?= h(date_br($todayDate)) ?></b>), sua assinatura será renovada a partir da data atual e a próxima cobrança será em <b><?= h(date_br($projectedNextBilling)) ?></b>.
             </div>
         <?php endif; ?>
 
@@ -464,10 +496,21 @@ $stripeBanner = match ((string) ($_GET['stripe'] ?? '')) {
                         <div class="meta-label">Moeda</div>
                         <div class="meta-value"><?= h($currency) ?></div>
                     </div>
-                    <div class="meta-box">
-                        <div class="meta-label">Próxima Cobrança</div>
-                        <div class="meta-value"><?= h(date_br($sub['next_billing_date'] ?? null)) ?></div>
-                    </div>
+                    <?php if ($isOverdue): ?>
+                        <div class="meta-box">
+                            <div class="meta-label">Data Atual</div>
+                            <div class="meta-value"><?= h(date_br($todayDate)) ?></div>
+                        </div>
+                        <div class="meta-box">
+                            <div class="meta-label">Próxima Cobrança (Pagando Hoje)</div>
+                            <div class="meta-value" style="color: var(--accent);"><?= h(date_br($projectedNextBilling)) ?></div>
+                        </div>
+                    <?php else: ?>
+                        <div class="meta-box">
+                            <div class="meta-label">Próxima Cobrança</div>
+                            <div class="meta-value"><?= h(date_br($sub['next_billing_date'] ?? null)) ?></div>
+                        </div>
+                    <?php endif; ?>
                 <?php endif; ?>
             </div>
 
