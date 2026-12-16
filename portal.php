@@ -438,7 +438,7 @@ $productTitle = (string) ($sub['product_name'] ?? 'Assinatura') . ($quantity > 1
                         <input type="hidden" name="token" value="<?= h($token) ?>">
                         <input type="hidden" name="action" value="start_checkout">
                         <button type="submit" class="btn btn-primary">
-                            <?= empty($sub['stripe_subscription_id']) ? 'Assinar / Pagar com Stripe' : 'Gerar Novo Checkout Stripe' ?>
+                            <?= empty($sub['stripe_subscription_id']) ? 'Assinar/Pagar' : 'Gerar Novo Checkout Stripe' ?>
                         </button>
                     </form>
                 <?php endif; ?>
