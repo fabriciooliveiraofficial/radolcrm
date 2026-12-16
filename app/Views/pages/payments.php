@@ -87,6 +87,7 @@ $pageHasPending=count(array_filter($pagination['rows'],static fn(array $row):boo
     $stripeFeeUsdPct = (float) setting($db, 'stripe_fee_usd_pct', '4.90');
     $stripeFeeUsdFixed = (float) setting($db, 'stripe_fee_usd_fixed', '0.30');
     $defaultBuId = (int) ($buFilter ?: 1);
+    $oneoffBusinesses = $db->fetchAll('SELECT id, name, icon FROM business_units WHERE active = 1 ORDER BY sort_order ASC, id ASC');
 ?>
 <div class="modal open">
     <a class="modal-backdrop" href="?page=payments<?= $buFilter ? '&bu=' . (int)$buFilter : '' ?>"></a>
@@ -114,7 +115,7 @@ $pageHasPending=count(array_filter($pagination['rows'],static fn(array $row):boo
             <label>
                 Negócio
                 <select name="business_unit_id" required>
-                    <?php foreach ($allBusinesses as $b): ?>
+                    <?php foreach ($oneoffBusinesses as $b): ?>
                         <option value="<?= (int)$b['id'] ?>" <?= (int)$b['id'] === $defaultBuId ? 'selected' : '' ?>><?= h(($b['icon'] ?? '🏢') . ' ' . $b['name']) ?></option>
                     <?php endforeach; ?>
                 </select>
