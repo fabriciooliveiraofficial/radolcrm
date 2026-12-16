@@ -8,7 +8,7 @@ use App\Core\Database;
 
 final class MigrationService
 {
-    private const VERSION = 28;
+    private const VERSION = 29;
 
     public function __construct(private readonly Database $db)
     {
@@ -1475,6 +1475,32 @@ final class MigrationService
                      payment_link = CASE WHEN payment_link LIKE '%cs_test_%' THEN NULL ELSE payment_link END
                  WHERE stripe_checkout_session_id LIKE 'cs_test_%'
                     OR payment_link LIKE '%cs_test_%'"
+            );
+        }
+
+        if ($version < 29) {
+            $this->db->query(
+                "DELETE FROM subscription_events
+                 WHERE details LIKE '%sub_1UnM7fRQEalHepXqgmdDKHFy%'
+                    OR details LIKE '%in_1UnM7fRQEalHepXqAgHUlSAv%'
+                    OR details LIKE '%re_3UnM7fRQEalHepXq1THMnWkL%'
+                    OR details LIKE '%ch_3UnM7fRQEalHepXq1F5ipQpz%'
+                    OR details LIKE '%pi_3UnM7fRQEalHepXq1c0RvcNA%'
+                    OR details LIKE '%cs_test_%'"
+            );
+            $this->db->query(
+                "DELETE FROM payments
+                 WHERE stripe_invoice_id = 'in_1UnM7fRQEalHepXqAgHUlSAv'
+                    OR stripe_payment_intent_id IN ('pi_3UnM7fRQEalHepXq1c0RvcNA', 'pi_3UnOlJRQEalHepXq0QhE2MfU')
+                    OR stripe_charge_id IN ('ch_3UnM7fRQEalHepXq1F5ipQpz', 'ch_3UnOlJRQEalHepXq04YTrLde')
+                    OR external_reference IN ('in_1UnM7fRQEalHepXqAgHUlSAv', 're_3UnM7fRQEalHepXq1THMnWkL', 'ch_3UnM7fRQEalHepXq1F5ipQpz', 'pi_3UnM7fRQEalHepXq1c0RvcNA', 'pi_3UnOlJRQEalHepXq0QhE2MfU')
+                    OR notes LIKE '%re_3UnM7fRQEalHepXq1THMnWkL%'
+                    OR (id = 155 AND payment_method = 'Stripe' AND amount = 5.57)"
+            );
+            $this->db->query(
+                "DELETE FROM stripe_webhook_events
+                 WHERE payload_json LIKE '%\"livemode\":false%'
+                    OR payload_json LIKE '%\"livemode\": false%'"
             );
         }
 
